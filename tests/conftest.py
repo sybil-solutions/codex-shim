@@ -18,3 +18,11 @@ def _disable_cursor_passthrough_by_default(monkeypatch, request):
         "codex_shim.cli.cursor_passthrough_available",
     ):
         monkeypatch.setattr(target, _off, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_codex_models_cache_by_default(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "codex_shim.settings.DEFAULT_CODEX_MODELS_CACHE",
+        tmp_path / "missing-models-cache.json",
+    )
