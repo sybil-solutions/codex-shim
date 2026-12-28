@@ -2,15 +2,28 @@ from __future__ import annotations
 
 import json
 import hashlib
+import os
 import plistlib
 import struct
 
 import pytest
 
 from codex_shim import cli
-from codex_shim.catalog import catalog_entry, write_catalog
+from codex_shim.catalog import (
+    build_catalog_payload,
+    catalog_entry,
+    refresh_catalog_if_changed,
+    write_catalog,
+)
 from codex_shim.opencode_go import opencode_go_model_row, write_opencode_go_models
-from codex_shim.settings import ModelSettings, chatgpt_passthrough_available, FALLBACK_CHATGPT_PASSTHROUGH_SLUGS
+from codex_shim.settings import (
+    FALLBACK_CHATGPT_PASSTHROUGH_SLUGS,
+    ModelSettings,
+    ShimModel,
+    chatgpt_passthrough_available,
+    default_model_slug,
+    load_cached_chatgpt_models,
+)
 
 
 @pytest.fixture
@@ -619,6 +632,327 @@ def test_update_app_asar_integrity_uses_asar_json_header_hash(tmp_path):
 
     data = plistlib.loads(info_plist.read_bytes())
     assert data["ElectronAsarIntegrity"]["Resources/app.asar"]["hash"] == hashlib.sha256(header_json).hexdigest()
+
+
+def _external_model(slug: str, display_name: str | None = None, *, index: int = 0) -> ShimModel:
+    return ShimModel(
+        slug=slug,
+        model=slug,
+        display_name=display_name or slug,
+        provider="openai",
+        base_url="http://127.0.0.1:9999/v1",
+        api_key="stub-key",
+        index=index,
+    )
+
+
+def test_load_cached_chatgpt_models_reports_source_status(tmp_path):
+    missing = tmp_path / "missing.json"
+    assert load_cached_chatgpt_models(missing) == ([], "missing")
+
+    empty = tmp_path / "empty.json"
+    empty.write_text(json.dumps({"models": [{"slug": "other-model", "visibility": "list"}]}), encoding="utf-8")
+    assert load_cached_chatgpt_models(empty) == ([], "empty")
+
+    malformed = tmp_path / "malformed.json"
+    malformed.write_text("{not-json", encoding="utf-8")
+    assert load_cached_chatgpt_models(malformed) == ([], "malformed")
+
+    wrong_root = tmp_path / "wrong-root.json"
+    wrong_root.write_text(json.dumps(["gpt-5.5"]), encoding="utf-8")
+    assert load_cached_chatgpt_models(wrong_root) == ([], "malformed")
+
+    wrong_models = tmp_path / "wrong-models.json"
+    wrong_models.write_text(json.dumps({"models": {}}), encoding="utf-8")
+    assert load_cached_chatgpt_models(wrong_models) == ([], "malformed")
+
+    valid = tmp_path / "valid.json"
+    valid.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {"slug": "gpt-6", "display_name": "GPT-6", "visibility": "list"},
+                    {"slug": "gpt-hidden", "display_name": "Hidden", "visibility": "hidden"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    entries, source = load_cached_chatgpt_models(valid)
+    assert source == "cache"
+    assert [e["slug"] for e in entries] == ["gpt-6"]
+
+
+def test_refresh_catalog_tracks_added_removed_and_updated_gpt_models(tmp_path, auth_present, monkeypatch):
+    monkeypatch.setenv("CODEX_SHIM_DISABLE_CURSOR", "1")
+    cache = tmp_path / "models_cache.json"
+    catalog = tmp_path / "custom_model_catalog.json"
+    monkeypatch.setattr("codex_shim.settings.DEFAULT_CODEX_MODELS_CACHE", cache)
+
+    cache.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "gpt-5.5",
+                        "display_name": "GPT-5.5",
+                        "context_window": 400000,
+                        "supported_reasoning_levels": [{"effort": "medium", "description": "Balanced"}],
+                        "visibility": "list",
+                    },
+                    {
+                        "slug": "gpt-retired",
+                        "display_name": "GPT Retired",
+                        "visibility": "list",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert refresh_catalog_if_changed([], catalog) is True
+    first = json.loads(catalog.read_text(encoding="utf-8"))["models"]
+    assert [m["slug"] for m in first] == ["gpt-5.5", "gpt-retired"]
+
+    cache.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "gpt-5.5",
+                        "display_name": "GPT-5.5 Turbo",
+                        "context_window": 512000,
+                        "supported_reasoning_levels": [{"effort": "high", "description": "Deep"}],
+                        "visibility": "list",
+                    },
+                    {
+                        "slug": "gpt-new",
+                        "display_name": "GPT New",
+                        "visibility": "list",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert refresh_catalog_if_changed([], catalog) is True
+    second = json.loads(catalog.read_text(encoding="utf-8"))["models"]
+    assert [m["slug"] for m in second] == ["gpt-5.5", "gpt-new"]
+    by_slug = {m["slug"]: m for m in second}
+    assert by_slug["gpt-5.5"]["display_name"] == "GPT-5.5 Turbo"
+    assert by_slug["gpt-5.5"]["context_window"] == 512000
+    assert by_slug["gpt-5.5"]["supported_reasoning_levels"] == [{"effort": "high", "description": "Deep"}]
+
+
+def test_build_catalog_payload_deduplicates_colliding_slug_and_keeps_others(tmp_path, auth_present, monkeypatch):
+    monkeypatch.setenv("CODEX_SHIM_DISABLE_CURSOR", "1")
+    cache = tmp_path / "models_cache.json"
+    cache.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {"slug": "gpt-5.5", "display_name": "Cached GPT-5.5", "visibility": "list"},
+                    {"slug": "gpt-5.5", "display_name": "Duplicate Cached GPT-5.5", "visibility": "list"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("codex_shim.settings.DEFAULT_CODEX_MODELS_CACHE", cache)
+    externals = [
+        _external_model("gpt-5.5", display_name="External Collision", index=0),
+        _external_model("custom-ext", display_name="Custom External", index=1),
+    ]
+
+    payload = build_catalog_payload(externals, cache_path=cache)
+    models = payload["models"]
+    assert [m["slug"] for m in models] == ["gpt-5.5", "custom-ext"]
+    assert models[0]["display_name"] == "Cached GPT-5.5"
+    assert models[1]["display_name"] == "Custom External"
+
+
+def test_refresh_catalog_if_changed_skips_rewrite_when_unchanged(tmp_path, auth_present, monkeypatch):
+    monkeypatch.setenv("CODEX_SHIM_DISABLE_CURSOR", "1")
+    cache = tmp_path / "models_cache.json"
+    catalog = tmp_path / "custom_model_catalog.json"
+    cache.write_text(
+        json.dumps({"models": [{"slug": "gpt-5.5", "display_name": "GPT-5.5", "visibility": "list"}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("codex_shim.settings.DEFAULT_CODEX_MODELS_CACHE", cache)
+
+    assert refresh_catalog_if_changed([], catalog) is True
+    old_mtime = catalog.stat().st_mtime - 60
+    os.utime(catalog, (old_mtime, old_mtime))
+    expected_ns = catalog.stat().st_mtime_ns
+
+    assert refresh_catalog_if_changed([], catalog) is False
+    assert catalog.stat().st_mtime_ns == expected_ns
+
+
+@pytest.mark.parametrize("mode", ["missing", "empty", "malformed"])
+def test_refresh_catalog_preserves_last_valid_catalog_and_externals_on_bad_cache(
+    tmp_path, auth_present, monkeypatch, mode
+):
+    monkeypatch.setenv("CODEX_SHIM_DISABLE_CURSOR", "1")
+    cache = tmp_path / "models_cache.json"
+    catalog = tmp_path / "custom_model_catalog.json"
+    monkeypatch.setattr("codex_shim.settings.DEFAULT_CODEX_MODELS_CACHE", cache)
+    externals = [_external_model("claude-ext", display_name="Claude External")]
+
+    cache.write_text(
+        json.dumps({"models": [{"slug": "gpt-retained", "display_name": "GPT Retained", "visibility": "list"}]}),
+        encoding="utf-8",
+    )
+    assert refresh_catalog_if_changed(externals, catalog) is True
+
+    if mode == "missing":
+        cache.unlink()
+    elif mode == "empty":
+        cache.write_text(json.dumps({"models": []}), encoding="utf-8")
+    else:
+        cache.write_text("{corrupt", encoding="utf-8")
+
+    assert refresh_catalog_if_changed(externals, catalog) is False
+    models = json.loads(catalog.read_text(encoding="utf-8"))["models"]
+    assert [m["slug"] for m in models] == ["gpt-retained", "claude-ext"]
+
+    fresh_catalog = tmp_path / "fresh_catalog.json"
+    assert refresh_catalog_if_changed(externals, fresh_catalog) is True
+    fresh_models = json.loads(fresh_catalog.read_text(encoding="utf-8"))["models"]
+    assert [m["slug"] for m in fresh_models] == [*FALLBACK_CHATGPT_PASSTHROUGH_SLUGS, "claude-ext"]
+
+
+def test_bad_cache_fallback_does_not_promote_or_resurrect_gpt_prefixed_byok(
+    tmp_path, auth_present, monkeypatch
+):
+    monkeypatch.setenv("CODEX_SHIM_DISABLE_CURSOR", "1")
+    cache = tmp_path / "models_cache.json"
+    catalog = tmp_path / "custom_model_catalog.json"
+    monkeypatch.setattr("codex_shim.settings.DEFAULT_CODEX_MODELS_CACHE", cache)
+
+    cache.write_text(
+        json.dumps({"models": [{"slug": "gpt-5.5", "display_name": "GPT-5.5", "visibility": "list"}]}),
+        encoding="utf-8",
+    )
+    byok_gpt = [_external_model("gpt-custom-local", display_name="GPT Custom Local", index=0)]
+    assert refresh_catalog_if_changed(byok_gpt, catalog) is True
+
+    # Break cache while BYOK model is still configured: keep it as BYOK (not promoted to priority 9000).
+    cache.unlink()
+    refresh_catalog_if_changed(byok_gpt, catalog)
+    models = {m["slug"]: m for m in json.loads(catalog.read_text(encoding="utf-8"))["models"]}
+    assert list(models.keys()) == ["gpt-5.5", "gpt-custom-local"]
+    assert "local BYOK shim" in models["gpt-custom-local"]["base_instructions"]
+    assert models["gpt-custom-local"]["priority"] == 1000
+
+    # Remove BYOK model while cache is still broken: do not resurrect it as a ChatGPT entry.
+    assert refresh_catalog_if_changed([], catalog) is True
+    remaining = json.loads(catalog.read_text(encoding="utf-8"))["models"]
+    assert [m["slug"] for m in remaining] == ["gpt-5.5"]
+
+
+def test_atomic_write_cleans_up_temp_files_and_preserves_existing_on_replace_failure(
+    tmp_path, auth_present, monkeypatch
+):
+    monkeypatch.setenv("CODEX_SHIM_DISABLE_CURSOR", "1")
+    cache = tmp_path / "models_cache.json"
+    catalog = tmp_path / "custom_model_catalog.json"
+    monkeypatch.setattr("codex_shim.settings.DEFAULT_CODEX_MODELS_CACHE", cache)
+
+    cache.write_text(
+        json.dumps({"models": [{"slug": "gpt-stable", "display_name": "GPT Stable", "visibility": "list"}]}),
+        encoding="utf-8",
+    )
+    write_catalog([], catalog)
+    original_text = catalog.read_text(encoding="utf-8")
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    cache.write_text(
+        json.dumps({"models": [{"slug": "gpt-next", "display_name": "GPT Next", "visibility": "list"}]}),
+        encoding="utf-8",
+    )
+
+    def _boom(_src, _dst):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr("codex_shim.catalog.os.replace", _boom)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        refresh_catalog_if_changed([], catalog)
+
+    assert catalog.read_text(encoding="utf-8") == original_text
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_default_model_slug_uses_first_cached_slug_when_default_retired(tmp_path, auth_present, monkeypatch):
+    cache = tmp_path / "models_cache.json"
+    monkeypatch.setattr("codex_shim.settings.DEFAULT_CODEX_MODELS_CACHE", cache)
+
+    cache.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {"slug": "gpt-5.6", "display_name": "GPT-5.6", "visibility": "list"},
+                    {"slug": "gpt-5.5", "display_name": "GPT-5.5", "visibility": "list"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert default_model_slug([], include_chatgpt=True) == "gpt-5.5"
+
+    cache.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {"slug": "gpt-6-mini", "display_name": "GPT-6 Mini", "visibility": "list"},
+                    {"slug": "gpt-6", "display_name": "GPT-6", "visibility": "list"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert default_model_slug([], include_chatgpt=True) == "gpt-6-mini"
+
+
+def test_cli_start_refreshes_catalog_before_launching_daemon(tmp_path, auth_present, monkeypatch):
+    monkeypatch.setenv("CODEX_SHIM_DISABLE_CURSOR", "1")
+    cache = tmp_path / "models_cache.json"
+    cache.write_text(
+        json.dumps({"models": [{"slug": "gpt-start", "display_name": "GPT Start", "visibility": "list"}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("codex_shim.settings.DEFAULT_CODEX_MODELS_CACHE", cache)
+    runtime_dir = tmp_path / ".codex-shim"
+    catalog = runtime_dir / "custom_model_catalog.json"
+    monkeypatch.setattr(cli, "RUNTIME_DIR", runtime_dir)
+    monkeypatch.setattr(cli, "CATALOG_PATH", catalog)
+    monkeypatch.setattr(cli, "PID_PATH", runtime_dir / "shim.pid")
+    monkeypatch.setattr(cli, "LOG_PATH", runtime_dir / "shim.log")
+
+    settings = tmp_path / "models.json"
+    settings.write_text(json.dumps({"models": []}), encoding="utf-8")
+
+    order: list[str] = []
+
+    class _FakeProc:
+        pid = 12345
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(cli, "_pid_running", lambda _pid: False)
+    monkeypatch.setattr(cli, "_healthy", lambda _port: True)
+
+    def _fake_popen(_cmd, _log, _env):
+        assert catalog.exists()
+        order.append("popen")
+        return _FakeProc()
+
+    monkeypatch.setattr(cli, "_popen_daemon", _fake_popen)
+    assert cli.start(settings, 8765) == 0
+    assert order == ["popen"]
+    assert [m["slug"] for m in json.loads(catalog.read_text(encoding="utf-8"))["models"]] == ["gpt-start"]
 
 
 class ModelSettingsFixture:

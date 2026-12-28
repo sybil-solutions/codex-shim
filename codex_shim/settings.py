@@ -114,19 +114,34 @@ def _minimal_chatgpt_passthrough_entry(slug: str, display_name: str) -> dict[str
     }
 
 
-def load_chatgpt_passthrough_catalog_models(cache_path: Path | None = None) -> list[dict[str, Any]]:
+def load_cached_chatgpt_models(cache_path: Path | None = None) -> tuple[list[dict[str, Any]], str]:
+    """Load listed GPT/Codex entries from Codex's local models cache.
+
+    Returns ``(entries, source)`` where ``source`` is ``"cache"``,
+    ``"missing"``, ``"empty"``, or ``"malformed"``.
+    """
     path = Path(cache_path or DEFAULT_CODEX_MODELS_CACHE).expanduser()
-    if path.exists():
-        try:
-            data = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError):
-            data = None
-        if isinstance(data, dict):
-            models = data.get("models")
-            if isinstance(models, list):
-                entries = [dict(model) for model in models if isinstance(model, dict) and _is_listed_gpt_model(model)]
-                if entries:
-                    return entries
+    if not path.exists():
+        return [], "missing"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return [], "malformed"
+    if not isinstance(data, dict):
+        return [], "malformed"
+    models = data.get("models")
+    if not isinstance(models, list):
+        return [], "malformed"
+    entries = [dict(model) for model in models if isinstance(model, dict) and _is_listed_gpt_model(model)]
+    if entries:
+        return entries, "cache"
+    return [], "empty"
+
+
+def load_chatgpt_passthrough_catalog_models(cache_path: Path | None = None) -> list[dict[str, Any]]:
+    entries, source = load_cached_chatgpt_models(cache_path)
+    if source == "cache":
+        return entries
     return [
         _minimal_chatgpt_passthrough_entry(
             slug,
@@ -359,6 +374,12 @@ def default_model_slug(models: list[ShimModel], include_chatgpt: bool | None = N
     if include_chatgpt is None:
         include_chatgpt = chatgpt_passthrough_available()
     if include_chatgpt:
+        cached = load_chatgpt_passthrough_catalog_models()
+        slugs = [slug for entry in cached if (slug := str(entry.get("slug") or "").strip())]
+        if CHATGPT_MODEL_SLUG in slugs:
+            return CHATGPT_MODEL_SLUG
+        if slugs:
+            return slugs[0]
         return CHATGPT_MODEL_SLUG
     usable = usable_byok_models(models)
     if usable:

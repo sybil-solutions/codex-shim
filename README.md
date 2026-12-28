@@ -565,7 +565,20 @@ model to `gpt-5.5`, and sends your Codex access token as `Authorization: Bearer
 bypasses configured BYOK routes entirely and uses your ChatGPT subscription quota.
 
 It is already in `.codex-shim/custom_model_catalog.json` after `codex-shim
-generate`. Select `GPT-5.5` in the picker, or run:
+generate`. Both `codex-shim generate` and `codex-shim start` refresh the
+merged catalog atomically whenever `~/.codex-shim/models.json` or
+`~/.codex/models_cache.json` changes, skipping the rewrite when the output is
+identical. There is no background polling timer. If
+`~/.codex/models_cache.json` is missing, empty, or malformed, the refresh
+preserves the last valid catalog's GPT/Codex entries alongside configured
+external entries (and falls back to built-in GPT slugs only on a fresh first
+run with no prior catalog). Note that Codex may stop refreshing
+`~/.codex/models_cache.json` while `model_catalog_json` is active, so upstream
+model updates do not flow in automatically from a stale cache — run the normal
+Codex client without `model_catalog_json` to update the cache, then restart
+Codex Desktop after catalog updates so it reloads the picker.
+
+Select `GPT-5.5` in the picker, or run:
 
 ```bash
 codex-model gpt-5.5
@@ -975,6 +988,11 @@ server is reachable.
   path. BYOK routes get normal function-tool translation.
 - The `bin/codex-app` and `bin/codex-model` shortcuts are POSIX shell scripts.
   In native Windows shells, use the installed `codex-shim` command instead.
+- Codex may stop refreshing `~/.codex/models_cache.json` while
+  `model_catalog_json` is active. The shim refreshes its merged catalog on
+  `generate` and `start` (no background polling timer), so run the normal Codex
+  client without `model_catalog_json` to refresh the cache and restart Codex
+  Desktop after catalog updates.
 
 ---
 
