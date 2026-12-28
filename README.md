@@ -212,6 +212,10 @@ setx no_proxy "127.0.0.1,localhost,::1"
 the launched process environment automatically; set them globally too if you run
 `codex.exe` directly.
 
+For opt-in Windows logon startup, single-listener port ownership checks,
+occupied-port recovery, API key rotation, clean rollback, and verification
+checklists, see [`docs/windows-startup.md`](docs/windows-startup.md).
+
 ---
 
 ## Quick start
