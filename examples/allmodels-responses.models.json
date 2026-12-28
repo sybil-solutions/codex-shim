@@ -1,0 +1,24 @@
+{
+  "models": [
+    {
+      "slug": "allmodels-kimi-k3-1-pro-abliterated",
+      "model": "moonshotai/kimi-k3.1-pro-abliterated",
+      "display_name": "AllModels Kimi K3.1 Pro Abliterated",
+      "provider": "openai",
+      "wire_api": "responses",
+      "base_url": "https://api.allmodels.io/oai",
+      "api_key_env": "ALLMODELS_API_KEY",
+      "reasoning_effort": "max"
+    },
+    {
+      "slug": "allmodels-deepseek-v4-1-flash-abliterated",
+      "model": "deepseek/deepseek-v4.1-flash-abliterated",
+      "display_name": "AllModels DeepSeek V4.1 Flash Abliterated",
+      "provider": "openai",
+      "wire_api": "responses",
+      "base_url": "https://api.allmodels.io/oai",
+      "api_key_env": "ALLMODELS_API_KEY",
+      "reasoning_effort": "max"
+    }
+  ]
+}

@@ -384,6 +384,10 @@ Native Responses route behavior:
   stripped before forwarding to avoid cross-provider continuation errors;
   same-route and unknown IDs are preserved.
 
+For a worked provider example, see
+[`docs/allmodels-responses.md`](docs/allmodels-responses.md) and
+[`examples/allmodels-responses.models.json`](examples/allmodels-responses.models.json).
+
 The shim also accepts Anthropic Messages requests at
 `http://127.0.0.1:8765/v1/messages`. For `openai` and
 `generic-chat-completion-api` models, it translates Messages requests to
