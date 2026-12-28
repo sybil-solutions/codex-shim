@@ -2189,14 +2189,17 @@ async def test_inline_compaction_trigger_streaming_and_second_compaction(
             decoded1 = decode_shim_compaction(cmp1["encrypted_content"])
             assert decoded1 and "RULE_ONE" in decoded1["summary"]
 
-            # Next normal turn decodes cmp1 and drops foreign compaction item.
+        # A restarted shim has empty owner maps. Local summaries must be self-contained.
+        async with TestClient(TestServer(ShimServer(settings).app())) as client:
             r2 = await client.post(
                 "/v1/responses",
                 json={
                     "model": "ext-trig",
                     "stream": False,
+                    "previous_response_id": completed["id"],
                     "input": [
                         cmp1,
+                        {"type": "reasoning", "id": "rs_other", "encrypted_content": "unknown-reasoning"},
                         {"type": "compaction", "id": "cmp_other", "encrypted_content": "opaque-other"},
                         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "NEW_DECISION"}]},
                     ],
@@ -2204,8 +2207,10 @@ async def test_inline_compaction_trigger_streaming_and_second_compaction(
             )
             assert r2.status == 200
             turn2_input = seen_bodies[1]["input"]
+            assert "unknown-reasoning" not in json.dumps(turn2_input)
             assert not any(i.get("type") == "compaction" for i in turn2_input)
             assert "RULE_ONE" in json.dumps(turn2_input)
+            assert "previous_response_id" not in seen_bodies[1]
 
             # 2nd compaction (non-streaming) decodes cmp1 into the summary prompt.
             r3 = await client.post(
@@ -2240,6 +2245,10 @@ async def test_inline_compaction_trigger_streaming_and_second_compaction(
     "bad_payload",
     [
         {"id": "r", "object": "response", "status": "completed", "output": []},
+        {"status": "failed", "output": [{"type": "output_text", "text": "partial"}]},
+        {"status": "completed", "output": [{"type": "output_text", "status": "incomplete", "text": "partial"}]},
+        {"output": [{"type": "output_text", "text": "partial"}, {"type": "mcp_call"}]},
+        {"output": [{"type": "message", "role": "user", "content": [{"text": "copied input"}]}]},
         {
             "id": "r",
             "object": "response",
@@ -2681,7 +2690,8 @@ async def test_cross_provider_opaque_items_isolated_across_chatgpt_external_and_
             )
             assert r4.status == 200
 
-    assert [i.get("id") for i in ext_responses_inputs[0]] == ["rs_ext_1", None]
+    # The first request predates the external response that establishes ownership.
+    assert [i.get("id") for i in ext_responses_inputs[0]] == [None]
     assert [i.get("id") for i in ext_responses_inputs[1]] == ["rs_ext_1", None]
     assert [i.get("id") for i in chatgpt_inputs[1]] == ["rs_gpt_1", None]
     chat_dump = json.dumps(ext_chat_messages[0])
@@ -2701,6 +2711,8 @@ async def test_native_responses_compact_narrow_400_and_invalid_json_handling(
         compact_calls += 1
         if mode["compact"] == "model_not_found":
             return web.json_response({"error": {"message": "Model not found"}}, status=400)
+        if mode["compact"] == "failed":
+            return web.json_response({"status": "failed", "output": [{"type": "output_text", "text": "partial"}]})
         if mode["compact"] == "ok_native":
             return web.json_response(
                 {
@@ -2772,6 +2784,11 @@ async def test_native_responses_compact_narrow_400_and_invalid_json_handling(
             assert r2.status == 200
             assert summary_calls == 1
 
+            mode["compact"] = "failed"
+            failed = await client.post("/v1/responses/compact", json={"model": "ext-narrow", "input": []})
+            assert failed.status == 502
+            assert summary_calls == 1
+
             # Native compact can still succeed afterwards (was not poisoned).
             mode["compact"] = "ok_native"
             r3 = await client.post("/v1/responses/compact", json={"model": "ext-narrow", "input": []})
@@ -2784,5 +2801,10 @@ async def test_native_responses_compact_narrow_400_and_invalid_json_handling(
             assert r4.status == 400
             assert summary_calls == 1
 
-    assert compact_calls == 4
+    assert compact_calls == 5
 
+
+def test_corrupt_local_summary_cannot_silently_disappear():
+    entry = {"type": "compaction", "encrypted_content": SHIM_COMPACTION_CONTENT_PREFIX + "broken"}
+    with pytest.raises(web.HTTPUnprocessableEntity):
+        _sanitize_chatgpt_passthrough_body({"input": [entry]})

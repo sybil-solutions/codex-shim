@@ -177,8 +177,10 @@ class ShimServer:
         prev_id = forwarded.get("previous_response_id")
         if (
             isinstance(prev_id, str)
-            and prev_id in self._response_owners
-            and self._response_owners[prev_id] != owner
+            and (
+                prev_id.startswith("resp_shim_compact_")
+                or (prev_id in self._response_owners and self._response_owners[prev_id] != owner)
+            )
         ):
             forwarded.pop("previous_response_id", None)
 
@@ -958,12 +960,7 @@ class ShimServer:
                 if for_summary:
                     continue
                 item_id = item.get("id")
-                if (
-                    item.get("encrypted_content")
-                    and isinstance(item_id, str)
-                    and item_id in self._reasoning_owners
-                    and self._reasoning_owners[item_id] != owner
-                ):
+                if item.get("encrypted_content") and self._reasoning_owners.get(str(item_id)) != owner:
                     continue
                 prepared.append(item)
                 continue
@@ -1053,17 +1050,9 @@ class ShimServer:
                         payload = await upstream.json(content_type=None)
                     except (aiohttp.ContentTypeError, json.JSONDecodeError, ValueError):
                         continue
-                if not isinstance(payload, dict):
+                if not _valid_compact_output(payload, summary=True):
                     continue
-                if payload.get("status") == "incomplete" or payload.get("incomplete_details"):
-                    continue
-                output = payload.get("output")
-                if isinstance(output, list) and any(
-                    isinstance(item, dict)
-                    and item.get("type") in {"function_call", "custom_tool_call", "local_shell_call"}
-                    for item in output
-                ):
-                    continue
+                output = payload["output"]
                 summary = _compact_summary_from_output(output)
                 if summary:
                     usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else None
@@ -1097,7 +1086,7 @@ class ShimServer:
             if err_resp is not None:
                 return err_resp
             assert summary is not None
-            response_id = f"resp_compact_{uuid.uuid4().hex[:20]}"
+            response_id = f"resp_shim_compact_{uuid.uuid4().hex}"
             compaction_item = {
                 "id": f"cmp_{uuid.uuid4().hex[:24]}",
                 "type": "compaction",
@@ -1234,16 +1223,15 @@ class ShimServer:
                                 {"error": {"message": "Upstream native compaction endpoint returned invalid JSON."}},
                                 status=502,
                             )
-                        if isinstance(payload, dict) and isinstance(payload.get("output"), list) and payload["output"]:
+                        if _valid_compact_output(payload, summary=False):
                             self._native_compact_support[support_key] = True
                             if payload.get("id"):
                                 self._record_response_owner(payload["id"], owner)
                             self._record_opaque_owners_from_output(payload.get("output"), owner)
                             _rewrite_response_model(payload, route.slug, source_model=route.model)
                             return web.json_response(payload)
-                        if route.native_compaction is True:
-                            _rewrite_response_model(payload, route.slug, source_model=route.model)
-                            return web.json_response(payload)
+                        if route.native_compaction is True or payload is not None:
+                            raise web.HTTPBadGateway(text="Invalid or unfinished native compaction result.")
                     else:
                         text = await upstream.text()
                         previously_supported = self._native_compact_support.get(support_key) is True
@@ -1544,7 +1532,10 @@ def _sanitize_chatgpt_passthrough_value(value: Any) -> Any:
         if item_type == "reasoning" and _has_shim_encrypted_content(value):
             return _DROP_ITEM
         if isinstance(item_type, str) and item_type in {"compaction", "context_compaction"}:
-            decoded = decode_shim_compaction(value.get("encrypted_content"))
+            encoded = value.get("encrypted_content")
+            decoded = decode_shim_compaction(encoded)
+            if decoded is None and isinstance(encoded, str) and encoded.startswith(SHIM_COMPACTION_CONTENT_PREFIX):
+                raise web.HTTPUnprocessableEntity(text="Unreadable local summary. Restore the original context.")
             if decoded is not None:
                 return _summary_compaction_message(decoded["summary"])
         output = {}
@@ -2810,6 +2801,38 @@ async def _as_compact_response(response: web.StreamResponse, model: str) -> web.
     return web.json_response(compacted)
 
 
+def _valid_compact_output(payload: Any, *, summary: bool) -> bool:
+    """Never let an unsuccessful 2xx response replace the client's history."""
+    if not isinstance(payload, dict) or payload.get("status", "completed") != "completed":
+        return False
+    if payload.get("error") or payload.get("incomplete_details"):
+        return False
+    output = payload.get("output")
+    if not isinstance(output, list) or not output:
+        return False
+    for item in output:
+        if not isinstance(item, dict) or item.get("status", "completed") != "completed":
+            return False
+        if summary:
+            if item.get("type") not in {"reasoning", "message", "output_text"}:
+                return False
+            if item.get("type") == "message" and item.get("role", "assistant") != "assistant":
+                return False
+    if summary:
+        # The caller extracts the text and rejects empty or whitespace-only results.
+        return True
+    # A native compacted window may also contain copied user messages.
+    return any(
+        item.get("type") in {"compaction", "context_compaction"}
+        and isinstance(item.get("encrypted_content"), str)
+        and item["encrypted_content"].strip()
+        for item in output
+    ) or any(
+        item.get("role") == "assistant" and _compact_summary_from_output([item])
+        for item in output
+    )
+
+
 def _compact_summary_from_output(output: Any) -> str:
     parts: list[str] = []
     if isinstance(output, list):
@@ -2820,16 +2843,16 @@ def _compact_summary_from_output(output: Any) -> str:
                 content = item.get("content") or []
                 if isinstance(content, list):
                     for part in content:
-                        if isinstance(part, dict) and part.get("text"):
-                            parts.append(str(part["text"]))
-            elif item.get("type") == "output_text" and item.get("text"):
-                parts.append(str(item["text"]))
+                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                            parts.append(part["text"])
+            elif item.get("type") == "output_text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
     return "\n".join(part for part in parts if part).strip()
 
 
 def _compact_response_payload(model: str, summary: str, usage: Any = None) -> dict[str, Any]:
     now = int(time.time())
-    response_id = f"resp_compact_{now}"
+    response_id = f"resp_shim_compact_{uuid.uuid4().hex}"
     text = summary or "No prior conversation state was available to compact."
     payload = {
         "id": response_id,
