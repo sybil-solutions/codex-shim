@@ -183,6 +183,7 @@ class ShimModel:
     max_output_tokens: int | None = None
     no_image_support: bool = False
     wire_api: str = ""
+    native_compaction: bool | None = None
     extra_headers: dict[str, str] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -265,6 +266,16 @@ class ModelSettings:
                     f"Model {model!r} cannot combine provider {provider!r} with wire_api {wire_api!r}."
                 )
             is_responses = wire_api == "responses" or (not wire_api and provider in RESPONSES_PROVIDERS)
+            raw_native_compaction = _field(row, "native_compaction", "nativeCompaction", default=None)
+            if raw_native_compaction is None:
+                native_compaction: bool | None = None
+            elif isinstance(raw_native_compaction, bool):
+                native_compaction = raw_native_compaction
+            else:
+                raise ValueError(
+                    f"Invalid native_compaction {raw_native_compaction!r} for model {model!r}. "
+                    "Expected a boolean or null."
+                )
 
             extra_headers = {
                 str(k): str(v)
@@ -296,6 +307,7 @@ class ModelSettings:
                     max_output_tokens=_int_or_none(_field(row, "max_output_tokens", "maxOutputTokens")),
                     no_image_support=bool(_field(row, "no_image_support", "noImageSupport", default=False)),
                     wire_api=wire_api,
+                    native_compaction=native_compaction,
                     extra_headers=extra_headers,
                     raw=row,
                 )
