@@ -803,6 +803,8 @@ On native Responses routes, summary-based compaction:
 - encodes summaries with a `codex-shim-compaction-v1:` prefix so subsequent
   turns expand them back into readable context while keeping foreign opaque
   compaction items out of other providers;
+- omits per-model `reasoning_effort` overrides during summary compaction so
+  reasoning tokens do not truncate the summary response;
 - returns HTTP `426` for `GET /v1/responses` WebSocket upgrades so clients fall
   back immediately to HTTP SSE.
 

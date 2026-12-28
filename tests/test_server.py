@@ -12,6 +12,7 @@ from codex_shim.server import (
     PICKER_TOKEN_HEADER,
     ResponsesStreamState,
     ShimServer,
+    _apply_responses_reasoning_effort,
     _current_managed_model,
     _join_responses_url,
     _picker_html,
@@ -3053,3 +3054,76 @@ async def test_openai_chat_reasoning_effort_override(tmp_path, auth_missing, iso
         ("vendor/chat-max", "max"),
     ]
 
+async def test_summary_compaction_omits_reasoning_effort_override_while_normal_turn_applies_it(
+    tmp_path, auth_missing, isolated_cache
+):
+    seen_reasonings = []
+
+    async def upstream_responses(request: web.Request):
+        body = await request.json()
+        seen_reasonings.append(body.get("reasoning"))
+        return web.json_response(
+            {
+                "id": f"resp_int_{len(seen_reasonings)}",
+                "object": "response",
+                "model": "vendor/m",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Summary ok."}],
+                    }
+                ],
+            }
+        )
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses", upstream_responses)
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-max-cmp",
+                            "model": "vendor/m",
+                            "provider": "openai",
+                            "wire_api": "responses",
+                            "reasoning_effort": "max",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key": "sk-int",
+                        }
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            r_norm = await client.post(
+                "/v1/responses",
+                json={
+                    "model": "ext-max-cmp",
+                    "stream": False,
+                    "reasoning": {"effort": "low", "summary": "auto"},
+                    "input": [{"type": "message", "role": "user", "content": "hi"}],
+                },
+            )
+            assert r_norm.status == 200
+            r_cmp = await client.post(
+                "/v1/responses",
+                json={
+                    "model": "ext-max-cmp",
+                    "stream": False,
+                    "reasoning": {"effort": "low", "summary": "auto"},
+                    "input": [
+                        {"type": "message", "role": "user", "content": "hi"},
+                        {"type": "compaction_trigger"},
+                    ],
+                },
+            )
+            assert r_cmp.status == 200
+
+    assert seen_reasonings == [{"effort": "max", "summary": "auto"}, None]
