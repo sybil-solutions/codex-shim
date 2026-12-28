@@ -252,6 +252,8 @@ class ShimServer:
             forwarded["model"] = route.model
             if "messages" in forwarded:
                 forwarded["messages"] = _normalize_roles(forwarded["messages"])
+            if route.reasoning_effort:
+                forwarded["reasoning_effort"] = route.reasoning_effort
             return await self._post_openai_chat(request, route, forwarded, as_responses=False)
         if route.is_anthropic:
             forwarded = chat_to_anthropic(body, route.model, route.max_output_tokens)
@@ -267,6 +269,8 @@ class ShimServer:
             )
         if route.is_openai_chat:
             forwarded = anthropic_messages_to_chat(body, route.model, route.max_output_tokens)
+            if route.reasoning_effort:
+                forwarded["reasoning_effort"] = route.reasoning_effort
             return await self._post_openai_chat_as_anthropic(request, route, forwarded)
         if route.is_anthropic:
             forwarded = dict(body)
@@ -306,6 +310,8 @@ class ShimServer:
             return await self._post_openai_responses(request, route, body)
         if route.is_openai_chat:
             forwarded = responses_to_chat(body, route.model)
+            if route.reasoning_effort:
+                forwarded["reasoning_effort"] = route.reasoning_effort
             return await self._post_openai_chat(request, route, forwarded, as_responses=True)
         if route.is_anthropic:
             forwarded = responses_to_anthropic(body, route.model, route.max_output_tokens)
@@ -838,6 +844,7 @@ class ShimServer:
         url = _join_responses_url(route.base_url)
         forwarded = _sanitize_chatgpt_passthrough_body(body)
         forwarded["model"] = route.model
+        _apply_responses_reasoning_effort(forwarded, route.reasoning_effort)
         if route.max_output_tokens is not None and "max_output_tokens" not in forwarded:
             forwarded["max_output_tokens"] = route.max_output_tokens
         self._strip_cross_provider_previous_response_id(forwarded, owner)
@@ -1138,6 +1145,15 @@ class ShimServer:
 
 
 _DROP_ITEM = object()
+
+
+def _apply_responses_reasoning_effort(forwarded: dict[str, Any], effort: str | None) -> None:
+    if not effort:
+        return
+    existing = forwarded.get("reasoning")
+    updated = dict(existing) if isinstance(existing, dict) else {}
+    updated["effort"] = effort
+    forwarded["reasoning"] = updated
 
 
 def _sanitize_chatgpt_passthrough_body(body: dict[str, Any]) -> dict[str, Any]:

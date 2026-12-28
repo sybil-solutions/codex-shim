@@ -327,7 +327,7 @@ Recommended schema:
 
 The loader also accepts camelCase aliases (`baseUrl`, `apiKey`, `apiKeyEnv`,
 `displayName`, `maxContextLimit`, `maxOutputTokens`, `noImageSupport`,
-`extraHeaders`) and a legacy top-level `customModels` array, so existing model
+`reasoningEffort`, `extraHeaders`) and a legacy top-level `customModels` array, so existing model
 config exports can be used directly.
 
 The shim **never writes your API keys** into the generated catalog. Put literal
@@ -400,11 +400,16 @@ Useful model fields:
 |---|---|
 | `display_name` | Human-readable picker label. |
 | `wire_api` | Optional protocol override (`responses`, `chat`, or `messages`). |
+| `reasoning_effort` | Optional explicit effort override (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; alias `reasoningEffort`). Sets `reasoning.effort` on native Responses routes (preserving sibling fields such as `summary`) and `reasoning_effort` on OpenAI chat-completions routes (including `/v1/messages` translated to chat completions), and restricts the generated catalog entry to that single level. Rejected for `anthropic` providers. Unconfigured routes and ChatGPT passthrough are left untouched. |
 | `api_key_env` | Name of an environment variable that contains the upstream API key. |
 | `max_context_limit` | Catalog context window and compaction limits. |
 | `max_output_tokens` | Default max output when translating to Anthropic, or default `max_output_tokens` on native Responses routes when omitted. |
 | `no_image_support` | When true, catalog advertises text-only input. |
 | `extra_headers` | Optional upstream headers merged into requests. |
+
+When `reasoning_effort` is configured, note that an upstream response echoing
+`reasoning.effort` confirms only the API parameter setting and cannot prove
+internal model reasoning compute.
 
 ### OpenCode Go
 

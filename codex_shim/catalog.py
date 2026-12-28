@@ -20,12 +20,34 @@ from .cursor_passthrough import cursor_catalog_entry, cursor_passthrough_availab
 
 PLAN_TIERS = ["free", "plus", "pro", "team", "business", "enterprise"]
 
+_REASONING_DESCRIPTIONS = {
+    "none": "No reasoning",
+    "minimal": "Minimal reasoning",
+    "low": "Faster, lighter reasoning",
+    "medium": "Balanced speed and reasoning",
+    "high": "Deeper reasoning",
+    "xhigh": "Extra-high reasoning where supported",
+    "max": "Maximum reasoning where supported",
+}
+
 
 def catalog_entry(model: ShimModel) -> dict:
     context = model.max_context_limit or _default_context(model)
     compact = max(8_000, int(context * 0.8))
     truncation = min(64_000, max(8_000, int(context * 0.32)))
-    reasoning = _reasoning_effort(model)
+    if model.reasoning_effort is not None:
+        reasoning = model.reasoning_effort
+        supported_reasoning_levels = [
+            {"effort": reasoning, "description": _REASONING_DESCRIPTIONS[reasoning]}
+        ]
+    else:
+        reasoning = _reasoning_effort(model)
+        supported_reasoning_levels = [
+            {"effort": "low", "description": "Faster, lighter reasoning"},
+            {"effort": "medium", "description": "Balanced speed and reasoning"},
+            {"effort": "high", "description": "Deeper reasoning"},
+            {"effort": "xhigh", "description": "Maximum reasoning where supported"},
+        ]
     return {
         "slug": model.slug,
         "display_name": model.display_name,
@@ -35,12 +57,7 @@ def catalog_entry(model: ShimModel) -> dict:
         "auto_compact_token_limit": compact,
         "truncation_policy": {"mode": "tokens", "limit": truncation},
         "default_reasoning_level": reasoning,
-        "supported_reasoning_levels": [
-            {"effort": "low", "description": "Faster, lighter reasoning"},
-            {"effort": "medium", "description": "Balanced speed and reasoning"},
-            {"effort": "high", "description": "Deeper reasoning"},
-            {"effort": "xhigh", "description": "Maximum reasoning where supported"},
-        ],
+        "supported_reasoning_levels": supported_reasoning_levels,
         "default_reasoning_summary": "none",
         "reasoning_summary_format": "none",
         "supports_reasoning_summaries": False,
