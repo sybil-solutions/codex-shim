@@ -645,3 +645,26 @@ class ModelSettingsFixture:
             )
         )
         return ModelSettings(path).load()[0]
+
+
+def test_stale_pid_cannot_stop_another_process_or_claim_its_listener(tmp_path, monkeypatch):
+    path = tmp_path / "pid"
+    path.write_text("8123")
+    monkeypatch.setattr(cli, "PID_PATH", path)
+    monkeypatch.setattr(cli, "_pid_running", lambda pid: True)
+    monkeypatch.setattr(cli, "_health", lambda port: {"ok": True, "pid": 9123})
+    monkeypatch.setattr(cli, "_terminate_pid", lambda pid: pytest.fail("unverified PID"))
+    assert cli.start(tmp_path / "settings", 8765) == 1
+    assert cli.status(8765) == 1
+    assert cli.stop(8765) == 1
+
+
+def test_restore_never_truncates_a_broken_managed_block(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    original = cli.MANAGED_BEGIN + '\nmodel = "local"\n[profiles.work]\nmodel = "other"\n'
+    path.write_text(original)
+    monkeypatch.setattr(cli, "CODEX_CONFIG_PATH", path)
+    monkeypatch.setattr(cli, "CODEX_CONFIG_BACKUP_PATH", tmp_path / "backup")
+    with pytest.raises(SystemExit, match="end marker"):
+        cli.restore_codex_config()
+    assert path.read_text() == original

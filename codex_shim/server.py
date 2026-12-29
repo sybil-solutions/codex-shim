@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import secrets
 import sys
@@ -179,6 +180,7 @@ class ShimServer:
         return web.json_response(
             {
                 "ok": True,
+                "pid": os.getpid(),
                 "models": count,
                 "chatgpt_passthrough": chatgpt_ok,
                 "cursor_passthrough": cursor_ok,
