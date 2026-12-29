@@ -107,8 +107,10 @@ If Windows uses a system proxy, ensure loopback bypasses it for both user
 environments:
 
 ```powershell
-[Environment]::SetEnvironmentVariable("NO_PROXY", "127.0.0.1,localhost,::1", "User")
-[Environment]::SetEnvironmentVariable("no_proxy", "127.0.0.1,localhost,::1", "User")
+$current = [Environment]::GetEnvironmentVariable("NO_PROXY", "User")
+$hosts = @($current -split ",") + @("127.0.0.1", "localhost", "::1")
+$value = ($hosts | Where-Object { $_ } | Select-Object -Unique) -join ","
+[Environment]::SetEnvironmentVariable("NO_PROXY", $value, "User")
 ```
 
 To confirm the task definition and trigger it manually:
@@ -124,6 +126,11 @@ Start-ScheduledTask -TaskName "codex-shim"
 ---
 
 ## 2. Check status and single-listener port ownership
+
+Before upgrading from a version that lacks a PID in `/health`, stop that
+daemon with its original CLI. Use the same port for `start`, `status`, and
+`stop`. A stale PID or a different process answering on the port now fails the
+identity check. Verify the process manually before cleaning up a stale PID.
 
 Check daemon health through the CLI and HTTP endpoint:
 

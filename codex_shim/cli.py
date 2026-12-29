@@ -11,7 +11,9 @@ import signal
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import tomllib
 import hashlib
 import json
 import plistlib
@@ -146,9 +148,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in {"stop", "disable"}:
         if args.command == "disable":
             restore_codex_config()
-        return stop()
+        return stop(args.port)
     if args.command == "restart":
-        stop()
+        if stop(args.port):
+            return 1
         generate(args.settings, args.port)
         return start(args.settings, args.port)
     if args.command == "status":
@@ -570,7 +573,7 @@ def install_codex_config(settings_path: Path, port: int, model_slug: str | None 
     default_slug = _resolve_model_slug(models, model_slug, router_config)
     CODEX_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    original = CODEX_CONFIG_PATH.read_text() if CODEX_CONFIG_PATH.exists() else ""
+    original = CODEX_CONFIG_PATH.read_text(encoding="utf-8-sig") if CODEX_CONFIG_PATH.exists() else ""
     cleaned = _remove_managed_config(original)
     current_top_level = _extract_top_level_key_lines(cleaned, MANAGED_TOP_LEVEL_KEYS)
     if current_top_level:
@@ -578,14 +581,17 @@ def install_codex_config(settings_path: Path, port: int, model_slug: str | None 
     else:
         previous_top_level = _managed_previous_top_level(original)
     if not previous_top_level and CODEX_CONFIG_BACKUP_PATH.exists():
-        previous_top_level = _extract_top_level_key_lines(CODEX_CONFIG_BACKUP_PATH.read_text(), MANAGED_TOP_LEVEL_KEYS)
+        previous_top_level = _extract_top_level_key_lines(
+            CODEX_CONFIG_BACKUP_PATH.read_text(encoding="utf-8-sig"),
+            MANAGED_TOP_LEVEL_KEYS,
+        )
     cleaned = _remove_top_level_keys(cleaned, MANAGED_TOP_LEVEL_KEYS)
     cleaned = _remove_section(cleaned, f"model_providers.{PROVIDER_NAME}")
     provider_name = _provider_display_name(models, default_slug, router_config)
     top_block, provider_block = _managed_config_blocks(
         default_slug, port, previous_top_level, provider_name=provider_name
     )
-    CODEX_CONFIG_PATH.write_text(top_block + "\n" + cleaned.lstrip() + "\n" + provider_block)
+    _write_user_config(top_block + "\n" + cleaned.lstrip() + "\n" + provider_block)
     print(f"Installed shim config into {CODEX_CONFIG_PATH}.")
 
 
@@ -619,17 +625,20 @@ def list_models(settings_path: Path) -> int:
 
 
 def start(settings_path: Path, port: int) -> int:
-    if _pid_running(_read_pid()):
-        print(f"Shim already running with pid {_read_pid()}.")
+    pid = _read_pid()
+    if _pid_running(pid):
+        if not _healthy(port, pid):
+            print(f"Cannot verify shim pid {pid} on port {port}. Check status before restarting.", file=sys.stderr)
+            return 1
+        print(f"Shim already running with pid {pid}.")
         return 0
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    log = LOG_PATH.open("ab")
     cmd = [
         sys.executable,
         "-m",
         "codex_shim.server",
         "--settings",
-        str(settings_path),
+        str(Path(settings_path).expanduser().resolve()),
         "--host",
         DEFAULT_HOST,
         "--port",
@@ -637,10 +646,11 @@ def start(settings_path: Path, port: int) -> int:
     ]
     env = os.environ.copy()
     env["PYTHONPATH"] = str(PROJECT_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
-    process = _popen_daemon(cmd, log, env)
-    PID_PATH.write_text(str(process.pid))
+    with LOG_PATH.open("ab") as log:
+        process = _popen_daemon(cmd, log, env)
     for _ in range(50):
-        if _healthy(port):
+        if process.poll() is None and _healthy(port, process.pid):
+            PID_PATH.write_text(str(process.pid))
             print(f"Shim started on http://{DEFAULT_HOST}:{port} with pid {process.pid}.")
             print(f"Log: {LOG_PATH}")
             return 0
@@ -648,16 +658,22 @@ def start(settings_path: Path, port: int) -> int:
             print(f"Shim exited during startup. See {LOG_PATH}.", file=sys.stderr)
             return 1
         time.sleep(0.1)
-    print(f"Shim process started but health check timed out. See {LOG_PATH}.", file=sys.stderr)
+    if process.poll() is None:
+        process.terminate()
+        process.wait(timeout=5)
+    print(f"Shim health check timed out. See {LOG_PATH}.", file=sys.stderr)
     return 1
 
 
-def stop() -> int:
+def stop(port: int = DEFAULT_PORT) -> int:
     pid = _read_pid()
     if not _pid_running(pid):
         print("Shim is not running.")
         PID_PATH.unlink(missing_ok=True)
         return 0
+    if not _healthy(port, pid):
+        print(f"Refusing to stop unverified pid {pid}. Check the listener on port {port}.", file=sys.stderr)
+        return 1
     _terminate_pid(pid)
     for _ in range(50):
         if not _pid_running(pid):
@@ -671,14 +687,17 @@ def stop() -> int:
 
 def restore_codex_config() -> None:
     if CODEX_CONFIG_PATH.exists():
-        current = CODEX_CONFIG_PATH.read_text()
+        current = CODEX_CONFIG_PATH.read_text(encoding="utf-8-sig")
         previous_top_level = _managed_previous_top_level(current)
         if not previous_top_level and CODEX_CONFIG_BACKUP_PATH.exists():
-            previous_top_level = _extract_top_level_key_lines(CODEX_CONFIG_BACKUP_PATH.read_text(), MANAGED_TOP_LEVEL_KEYS)
+            previous_top_level = _extract_top_level_key_lines(
+                CODEX_CONFIG_BACKUP_PATH.read_text(encoding="utf-8-sig"),
+                MANAGED_TOP_LEVEL_KEYS,
+            )
         restored = _remove_managed_config(current)
         restored = _remove_section(restored, f"model_providers.{PROVIDER_NAME}")
         restored = _restore_missing_top_level_keys(restored.lstrip(), previous_top_level)
-        CODEX_CONFIG_PATH.write_text(restored)
+        _write_user_config(restored)
         print(f"Removed shim config from {CODEX_CONFIG_PATH}.")
     if CODEX_CONFIG_BACKUP_PATH.exists():
         CODEX_CONFIG_BACKUP_PATH.unlink()
@@ -689,7 +708,7 @@ def status(port: int) -> int:
     pid = _read_pid()
     if _pid_running(pid):
         health = _health(port)
-        if health is not None:
+        if _matches_daemon(health, pid):
             model_count = health.get("models", "unknown")
             print(f"Shim is running on http://{DEFAULT_HOST}:{port} with pid {pid} ({model_count} models).")
             return 0
@@ -701,10 +720,9 @@ def status(port: int) -> int:
 
 
 def ensure_started(settings_path: Path, port: int) -> None:
-    if not (_pid_running(_read_pid()) and _healthy(port)):
-        code = start(settings_path, port)
-        if code:
-            raise SystemExit(code)
+    code = start(settings_path, port)
+    if code:
+        raise SystemExit(code)
 
 
 def exec_codex(settings_path: Path, port: int, codex_args: list[str]) -> None:
@@ -1071,14 +1089,55 @@ stream_idle_timeout_ms = 600000
     return top_block, provider_block
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` via a same-directory temp file and ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(text)
+            tmp.flush()
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _write_user_config(text: str) -> None:
+    try:
+        tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise SystemExit("Invalid generated TOML. Left Codex settings untouched.") from exc
+    _atomic_write_text(CODEX_CONFIG_PATH, text)
+
+
 def _remove_managed_config(text: str) -> str:
-    while MANAGED_BEGIN in text:
-        before, rest = text.split(MANAGED_BEGIN, 1)
-        if MANAGED_END not in rest:
-            return before
-        _, after = rest.split(MANAGED_END, 1)
-        text = before + after
-    return text
+    kept = []
+    inside = False
+    for line in text.splitlines(keepends=True):
+        marker = line.strip()
+        if marker in {MANAGED_BEGIN, MANAGED_END}:
+            if (inside and marker == MANAGED_BEGIN) or (not inside and marker == MANAGED_END):
+                raise SystemExit("Invalid shim config markers. Left Codex settings untouched.")
+            inside = not inside
+        elif not inside:
+            kept.append(line)
+    if inside:
+        raise SystemExit("Missing shim end marker. Left Codex settings untouched.")
+    return "".join(kept)
 
 
 def _remove_top_level_keys(text: str, keys: set[str]) -> str:
@@ -1257,7 +1316,7 @@ def _current_managed_model() -> str | None:
     if not CODEX_CONFIG_PATH.exists():
         return None
     in_managed = False
-    for line in CODEX_CONFIG_PATH.read_text().splitlines():
+    for line in CODEX_CONFIG_PATH.read_text(encoding="utf-8-sig").splitlines():
         stripped = line.strip()
         if stripped == MANAGED_BEGIN:
             in_managed = True
@@ -1281,8 +1340,12 @@ def _valid_model_slugs(models, router_config=None) -> set[str]:
     return slugs
 
 
-def _healthy(port: int) -> bool:
-    return _health(port) is not None
+def _matches_daemon(health: dict | None, pid: int | None) -> bool:
+    return bool(pid and isinstance(health, dict) and health.get("ok") is True and health.get("pid") == pid)
+
+
+def _healthy(port: int, pid: int | None) -> bool:
+    return _matches_daemon(_health(port), pid)
 
 
 def _health(port: int) -> dict | None:
@@ -1303,7 +1366,7 @@ def _read_pid() -> int | None:
 
 
 def _pid_running(pid: int | None) -> bool:
-    if not pid:
+    if not pid or pid <= 0:
         return False
     if os.name == "nt":
         handle = ctypes.windll.kernel32.OpenProcess(WINDOWS_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
