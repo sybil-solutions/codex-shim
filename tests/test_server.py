@@ -1851,11 +1851,11 @@ async def test_native_responses_strips_only_cross_provider_previous_response_id(
 
     real_post = server_module.ClientSession.post
 
-    async def routing_post(self, url, json=None, headers=None):
+    async def routing_post(self, url, json=None, headers=None, **kwargs):
         if url.startswith("https://chatgpt.com/"):
             seen_chatgpt_prev_ids.append((url, (json or {}).get("previous_response_id")))
             return FakeChatGPTUpstream()
-        return await real_post(self, url, json=json, headers=headers)
+        return await real_post(self, url, json=json, headers=headers, **kwargs)
 
     monkeypatch.setattr("codex_shim.server.ClientSession.post", routing_post)
 
@@ -1921,4 +1921,27 @@ async def test_native_responses_strips_only_cross_provider_previous_response_id(
         ("https://chatgpt.com/backend-api/codex/responses", "resp_chatgpt_1"),
         ("https://chatgpt.com/backend-api/codex/responses/compact", None),
     ]
+
+
+@pytest.mark.parametrize("endpoint", ["responses", "responses/compact"])
+async def test_native_routes_never_replay_requests_on_redirect(tmp_path, auth_missing, endpoint):
+    async def redirect(request):
+        raise web.HTTPTemporaryRedirect(location="/unexpected")
+
+    async def unexpected(request):
+        pytest.fail("the upstream URL changed without consent")
+
+    app = web.Application()
+    app.router.add_post("/v1/" + endpoint, redirect)
+    app.router.add_post("/unexpected", unexpected)
+    async with TestServer(app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(json.dumps({"models": [{
+            "model": "vendor/test", "provider": "responses", "api_key": "stub",
+            "base_url": str(upstream.make_url("/v1")),
+        }]}))
+        async with TestClient(TestServer(ShimServer(settings).app())) as client:
+            response = await client.post("/v1/" + endpoint, json={"model": "vendor/test", "input": "test"})
+            assert response.status == 502
+            assert "redirect" in await response.text()
 

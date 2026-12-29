@@ -214,7 +214,7 @@ class ModelSettings:
             if self.path == DEFAULT_SETTINGS:
                 return []
             raise FileNotFoundError(self.path)
-        data = json.loads(self.path.read_text())
+        data = json.loads(self.path.read_text(encoding="utf-8-sig"))
         rows = _model_rows(data)
         model_counts: dict[str, int] = {}
         for row in rows:
@@ -234,7 +234,11 @@ class ModelSettings:
             index = int(row.get("index", fallback_index))
             display_name = str(_field(row, "display_name", "displayName", default=model)).strip()
             slug_base = str(row.get("slug") or (display_name if model_counts.get(model, 0) > 1 else model))
-            slug = slugify(slug_base)
+            # A saved thread refers to the exact configured slug, including version dots.
+            if row.get("slug") and re.fullmatch(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)+", slug_base):
+                slug = slug_base
+            else:
+                slug = slugify(slug_base)
             if slug in used:
                 slug = f"{slug}-{index}"
             while slug in used:

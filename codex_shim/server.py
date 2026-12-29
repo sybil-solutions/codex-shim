@@ -848,7 +848,9 @@ class ShimServer:
         )
         _dump_debug_request(route.slug, url, forwarded)
         async with ClientSession(timeout=self.timeout) as session:
-            upstream = await session.post(url, json=forwarded, headers=headers)
+            upstream = await session.post(url, json=forwarded, headers=headers, allow_redirects=False)
+            if 300 <= upstream.status < 400:
+                raise web.HTTPBadGateway(text="Use the final Responses URL instead of a redirect.")
             if upstream.status >= 400:
                 return await _error_response(upstream, slug=route.slug)
             if forwarded.get("stream"):
@@ -879,7 +881,9 @@ class ShimServer:
         headers.setdefault("Accept", "application/json")
         _dump_debug_request(route.slug, url, forwarded)
         async with ClientSession(timeout=self.timeout) as session:
-            upstream = await session.post(url, json=forwarded, headers=headers)
+            upstream = await session.post(url, json=forwarded, headers=headers, allow_redirects=False)
+            if 300 <= upstream.status < 400:
+                raise web.HTTPBadGateway(text="Use the final Responses URL instead of a redirect.")
             if upstream.status >= 400:
                 return await _error_response(upstream, slug=route.slug)
             payload = await upstream.json(content_type=None)

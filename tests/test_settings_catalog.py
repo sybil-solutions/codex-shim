@@ -798,3 +798,18 @@ def test_native_responses_and_env_placeholders_do_not_inherit_cursor_key(monkeyp
     assert models["chat-placeholder-missing"].api_key == ""
     assert models["cursor-chat"].api_key == "cursor-file-secret"
 
+
+def test_saved_dotted_route_and_utf8_bom(tmp_path):
+    path = tmp_path / "models.json"
+    row = {
+        "slug": "vendor-v4.1",
+        "model": "vendor/v4.1",
+        "provider": "responses",
+        "base_url": "https://example.invalid",
+        "display_name": "Version 4.1",
+    }
+    path.write_text(json.dumps({"models": [row]}, ensure_ascii=False), encoding="utf-8-sig")
+    settings = ModelSettings(path)
+    assert settings.by_slug_or_model("vendor-v4.1").display_name == "Version 4.1"
+    assert catalog_entry(settings.load()[0])["slug"] == "vendor-v4.1"
+
