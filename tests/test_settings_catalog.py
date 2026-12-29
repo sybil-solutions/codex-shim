@@ -10,7 +10,12 @@ import pytest
 from codex_shim import cli
 from codex_shim.catalog import catalog_entry, write_catalog
 from codex_shim.opencode_go import opencode_go_model_row, write_opencode_go_models
-from codex_shim.settings import ModelSettings, chatgpt_passthrough_available, FALLBACK_CHATGPT_PASSTHROUGH_SLUGS
+from codex_shim.settings import (
+    FALLBACK_CHATGPT_PASSTHROUGH_SLUGS,
+    ModelSettings,
+    VALID_REASONING_EFFORTS,
+    chatgpt_passthrough_available,
+)
 
 
 @pytest.fixture
@@ -645,3 +650,332 @@ class ModelSettingsFixture:
             )
         )
         return ModelSettings(path).load()[0]
+
+
+def test_wire_api_responses_opts_openai_models_into_native_responses(tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "chat-default",
+                        "model": "vendor/chat",
+                        "provider": "openai",
+                        "base_url": "https://api.example.invalid/v1",
+                        "api_key": "k1",
+                    },
+                    {
+                        "slug": "resp-snake",
+                        "model": "vendor/resp-1",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "api_key": "k2",
+                    },
+                    {
+                        "slug": "resp-camel",
+                        "model": "vendor/resp-2",
+                        "provider": "generic-chat-completion-api",
+                        "wireApi": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "api_key": "k3",
+                    },
+                ]
+            }
+        )
+    )
+    chat_default, resp_snake, resp_camel = ModelSettings(settings).load()
+    assert chat_default.is_responses is False
+    assert chat_default.is_openai_chat is True
+    assert resp_snake.is_responses is True
+    assert resp_snake.is_openai_chat is False
+    assert resp_camel.is_responses is True
+    assert resp_camel.is_openai_chat is False
+
+
+@pytest.mark.parametrize("provider", ["openai-responses", "responses", "generic-responses-api"])
+def test_responses_provider_aliases_enable_native_responses(tmp_path, provider):
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "alias-model",
+                        "model": "vendor/model",
+                        "provider": provider,
+                        "base_url": "https://api.example.invalid/oai",
+                        "api_key": "k",
+                    }
+                ]
+            }
+        )
+    )
+    [model] = ModelSettings(settings).load()
+    assert model.is_responses is True
+    assert model.is_openai_chat is False
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {
+            "model": "bad-wire",
+            "provider": "openai",
+            "wire_api": "grpc",
+            "base_url": "https://api.example.invalid/v1",
+        },
+        {
+            "model": "bad-combo-anthropic",
+            "provider": "anthropic",
+            "wire_api": "responses",
+            "base_url": "https://api.example.invalid/v1",
+        },
+        {
+            "model": "bad-combo-responses",
+            "provider": "openai-responses",
+            "wire_api": "chat",
+            "base_url": "https://api.example.invalid/v1",
+        },
+    ],
+)
+def test_invalid_wire_api_raises_value_error(tmp_path, row):
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"models": [row]}))
+    with pytest.raises(ValueError):
+        ModelSettings(settings).load()
+
+
+def test_native_responses_and_env_placeholders_do_not_inherit_cursor_key(monkeypatch, tmp_path):
+    cursor_key_file = tmp_path / "cursor-api-key"
+    cursor_key_file.write_text("cursor-file-secret")
+    monkeypatch.setattr("codex_shim.settings.DEFAULT_CURSOR_API_KEY_FILE", cursor_key_file)
+    monkeypatch.setenv("CURSOR_API_KEY", "cursor-env-secret")
+    monkeypatch.delenv("MISSING_ROUTE_KEY", raising=False)
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "resp-no-key",
+                        "model": "vendor/m1",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                    },
+                    {
+                        "slug": "resp-env-missing",
+                        "model": "vendor/m2",
+                        "provider": "openai-responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "api_key_env": "MISSING_ROUTE_KEY",
+                    },
+                    {
+                        "slug": "resp-placeholder-missing",
+                        "model": "vendor/m3",
+                        "provider": "openai-responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "api_key": "${MISSING_ROUTE_KEY}",
+                    },
+                    {
+                        "slug": "chat-placeholder-missing",
+                        "model": "vendor/m4",
+                        "provider": "openai",
+                        "base_url": "https://api.example.invalid/v1",
+                        "api_key": "${MISSING_ROUTE_KEY}",
+                    },
+                    {
+                        "slug": "cursor-chat",
+                        "model": "composer-2.5",
+                        "provider": "openai",
+                        "base_url": "https://cursor-api.example.invalid/v1",
+                    },
+                ]
+            }
+        )
+    )
+    models = {m.slug: m for m in ModelSettings(settings).load()}
+    assert models["resp-no-key"].api_key == ""
+    assert models["resp-env-missing"].api_key == ""
+    assert models["resp-placeholder-missing"].api_key == ""
+    assert models["chat-placeholder-missing"].api_key == ""
+    assert models["cursor-chat"].api_key == "cursor-file-secret"
+
+
+def test_saved_dotted_route_and_utf8_bom(tmp_path):
+    path = tmp_path / "models.json"
+    row = {
+        "slug": "vendor-v4.1",
+        "model": "vendor/v4.1",
+        "provider": "responses",
+        "base_url": "https://example.invalid",
+        "display_name": "Version 4.1",
+    }
+    path.write_text(json.dumps({"models": [row]}, ensure_ascii=False), encoding="utf-8-sig")
+    settings = ModelSettings(path)
+    assert settings.by_slug_or_model("vendor-v4.1").display_name == "Version 4.1"
+    assert catalog_entry(settings.load()[0])["slug"] == "vendor-v4.1"
+
+
+def test_reasoning_effort_snake_and_camel_case_and_catalog_metadata(tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "resp-snake",
+                        "model": "vendor/m1",
+                        "display_name": "Low Label Model",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "reasoning_effort": "max",
+                    },
+                    {
+                        "slug": "resp-camel",
+                        "model": "vendor/m2",
+                        "display_name": "Camel Override",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "reasoningEffort": " XHIGH ",
+                    },
+                    {
+                        "slug": "resp-none",
+                        "model": "vendor/m3",
+                        "display_name": "High Display",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "reasoning_effort": None,
+                    },
+                    {
+                        "slug": "resp-omitted",
+                        "model": "vendor/m4",
+                        "display_name": "Low Display",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                    },
+                ]
+            }
+        )
+    )
+    models = {m.slug: m for m in ModelSettings(settings).load()}
+
+    assert models["resp-snake"].reasoning_effort == "max"
+    snake_entry = catalog_entry(models["resp-snake"])
+    assert snake_entry["default_reasoning_level"] == "max"
+    assert [lvl["effort"] for lvl in snake_entry["supported_reasoning_levels"]] == ["max"]
+    assert snake_entry["supported_reasoning_levels"][0]["description"]
+
+    assert models["resp-camel"].reasoning_effort == "xhigh"
+    camel_entry = catalog_entry(models["resp-camel"])
+    assert camel_entry["default_reasoning_level"] == "xhigh"
+    assert [lvl["effort"] for lvl in camel_entry["supported_reasoning_levels"]] == ["xhigh"]
+
+    assert models["resp-none"].reasoning_effort is None
+    none_entry = catalog_entry(models["resp-none"])
+    assert none_entry["default_reasoning_level"] == "high"
+    assert [lvl["effort"] for lvl in none_entry["supported_reasoning_levels"]] == [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]
+
+    assert models["resp-omitted"].reasoning_effort is None
+    omitted_entry = catalog_entry(models["resp-omitted"])
+    assert omitted_entry["default_reasoning_level"] == "low"
+    assert [lvl["effort"] for lvl in omitted_entry["supported_reasoning_levels"]] == [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]
+
+
+def test_reasoning_effort_all_valid_levels_map_in_catalog(tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": f"effort-{level}",
+                        "model": f"vendor/{level}",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "reasoning_effort": level,
+                    }
+                    for level in VALID_REASONING_EFFORTS
+                ]
+            }
+        )
+    )
+    models = ModelSettings(settings).load()
+    assert [m.reasoning_effort for m in models] == list(VALID_REASONING_EFFORTS)
+    for model in models:
+        entry = catalog_entry(model)
+        assert entry["default_reasoning_level"] == model.reasoning_effort
+        assert len(entry["supported_reasoning_levels"]) == 1
+        assert entry["supported_reasoning_levels"][0]["effort"] == model.reasoning_effort
+        assert entry["supported_reasoning_levels"][0]["description"]
+
+
+@pytest.mark.parametrize("bad_value", ["extreme", "", 123, True])
+def test_invalid_reasoning_effort_raises_value_error_and_cli_exits(tmp_path, bad_value):
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "model": "bad-effort-model",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "reasoning_effort": bad_value,
+                    }
+                ]
+            }
+        )
+    )
+    with pytest.raises(ValueError) as exc_info:
+        ModelSettings(settings).load()
+    message = str(exc_info.value)
+    assert "reasoning_effort" in message
+    assert "bad-effort-model" in message
+    assert "max" in message
+
+    with pytest.raises(SystemExit) as sys_exc:
+        cli._load_models(settings)
+    assert "reasoning_effort" in str(sys_exc.value)
+    assert "bad-effort-model" in str(sys_exc.value)
+
+
+def test_reasoning_effort_rejected_for_anthropic_provider(tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "model": "claude-sonnet",
+                        "provider": "anthropic",
+                        "base_url": "https://api.example.invalid/v1",
+                        "reasoning_effort": "max",
+                    }
+                ]
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="anthropic.*reasoning_effort"):
+        ModelSettings(settings).load()
+    with pytest.raises(SystemExit, match="anthropic.*reasoning_effort"):
+        cli._load_models(settings)
+

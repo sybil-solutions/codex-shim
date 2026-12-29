@@ -214,6 +214,7 @@ so a stale shell variable cannot override your CLI OAuth login.
 | ChatGPT/Codex passthrough | `codex login` / `~/.codex/auth.json` | `gpt-5.5` | Native Codex Responses backend |
 | Cursor/Composer passthrough | `cursor-agent login` | `composer-2-5` | `cursor-agent --print` bridge |
 | BYOK OpenAI-compatible | `api_key` or `api_key_env` in settings | your configured slug | `/chat/completions` |
+| BYOK native Responses | `api_key` or `api_key_env` in settings | your configured slug | `<base_url>/responses` |
 | BYOK Anthropic-compatible | `api_key` or `api_key_env` in settings | your configured slug | `/messages` |
 
 Use subscription passthrough when you want to spend subscription quota through
