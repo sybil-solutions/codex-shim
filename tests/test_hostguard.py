@@ -109,3 +109,13 @@ async def test_env_allowlisted_host_is_allowed(monkeypatch, settings_file):
         assert resp.status == 200
     finally:
         await client.close()
+
+
+async def test_browser_post_cannot_spend_local_credentials(settings_file):
+    async with TestClient(TestServer(ShimServer(settings_file).app())) as client:
+        response = await client.post(
+            "/v1/responses",
+            headers={"Origin": "https://example.invalid"},
+            json={"model": "real-openai"},
+        )
+        assert response.status == 403
