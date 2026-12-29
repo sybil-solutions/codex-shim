@@ -12,7 +12,7 @@ from .settings import (
     FALLBACK_CHATGPT_PASSTHROUGH_SLUGS,
     PROVIDER_NAME,
     ShimModel,
-    _is_listed_gpt_model,
+    _load_existing_catalog_gpt_entries,
     _minimal_chatgpt_passthrough_entry,
     available_model_slugs,
     chatgpt_passthrough_available,
@@ -105,40 +105,6 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def _is_byok_catalog_entry(entry: dict) -> bool:
-    base_instructions = str(entry.get("base_instructions") or "")
-    description = str(entry.get("description") or "")
-    return "local BYOK shim" in base_instructions or description.endswith("via local Codex shim.")
-
-
-def _load_existing_catalog_gpt_entries(
-    path: Path,
-    *,
-    exclude_slugs: set[str] | None = None,
-) -> list[dict]:
-    """Extract previously written listed GPT/Codex entries from an existing catalog."""
-    if not path.exists():
-        return []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return []
-    if not isinstance(data, dict):
-        return []
-    models = data.get("models")
-    if not isinstance(models, list):
-        return []
-    excluded = exclude_slugs or set()
-    return [
-        dict(model)
-        for model in models
-        if isinstance(model, dict)
-        and _is_listed_gpt_model(model)
-        and not _is_byok_catalog_entry(model)
-        and str(model.get("slug") or "").strip() not in excluded
-    ]
-
-
 def _normalize_chatgpt_entries(raw_entries: list[dict]) -> list[dict]:
     entries: list[dict] = []
     for raw in raw_entries:
@@ -148,11 +114,13 @@ def _normalize_chatgpt_entries(raw_entries: list[dict]) -> list[dict]:
             **_minimal_chatgpt_passthrough_entry(slug, display_name),
             **raw,
         }
-        entry["visibility"] = "list"
+        # Hidden internal models must stay routable without appearing in the picker.
+        if entry.get("visibility") == "hide":
+            entry.pop("isDefault", None)
         entry.setdefault("available_in_plans", PLAN_TIERS)
         entry.setdefault("minimal_client_version", "0.0.1")
         entry.setdefault("supported_in_api", True)
-        if entry.get("slug") == CHATGPT_MODEL_SLUG:
+        if entry.get("slug") == CHATGPT_MODEL_SLUG and entry.get("visibility") != "hide":
             entry["isDefault"] = True
             entry["priority"] = max(int(entry.get("priority") or 0), 10000)
         entries.append(entry)

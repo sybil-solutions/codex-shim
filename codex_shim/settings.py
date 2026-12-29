@@ -12,6 +12,7 @@ DEFAULT_SETTINGS = Path.home() / ".codex-shim" / "models.json"
 DEFAULT_CURSOR_API_KEY_FILE = Path.home() / ".codex-shim" / "cursor-api-key"
 DEFAULT_CODEX_AUTH = Path.home() / ".codex" / "auth.json"
 DEFAULT_CODEX_MODELS_CACHE = Path.home() / ".codex" / "models_cache.json"
+DEFAULT_GENERATED_CATALOG = Path(__file__).resolve().parents[1] / ".codex-shim" / "custom_model_catalog.json"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 PROVIDER_NAME = "codex_shim"
@@ -138,10 +139,49 @@ def load_cached_chatgpt_models(cache_path: Path | None = None) -> tuple[list[dic
     return [], "empty"
 
 
+def _is_byok_catalog_entry(entry: dict[str, Any]) -> bool:
+    base_instructions = str(entry.get("base_instructions") or "")
+    description = str(entry.get("description") or "")
+    return "local BYOK shim" in base_instructions or description.endswith("via local Codex shim.")
+
+
+def _load_existing_catalog_gpt_entries(
+    path: Path,
+    *,
+    exclude_slugs: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract previously written listed GPT/Codex entries from an existing catalog."""
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    models = data.get("models")
+    if not isinstance(models, list):
+        return []
+    excluded = exclude_slugs or set()
+    return [
+        dict(model)
+        for model in models
+        if isinstance(model, dict)
+        and _is_listed_gpt_model(model)
+        and not _is_byok_catalog_entry(model)
+        and str(model.get("slug") or "").strip() not in excluded
+    ]
+
+
 def load_chatgpt_passthrough_catalog_models(cache_path: Path | None = None) -> list[dict[str, Any]]:
     entries, source = load_cached_chatgpt_models(cache_path)
     if source == "cache":
         return entries
+    if cache_path is None:
+        # Keep the runtime router in sync with catalog generation during a cache outage.
+        retained = _load_existing_catalog_gpt_entries(DEFAULT_GENERATED_CATALOG)
+        if retained:
+            return retained
     return [
         _minimal_chatgpt_passthrough_entry(
             slug,
@@ -159,7 +199,7 @@ def chatgpt_passthrough_display_names(cache_path: Path | None = None) -> dict[st
     return {
         str(model["slug"]): str(model.get("display_name") or model["slug"])
         for model in load_chatgpt_passthrough_catalog_models(cache_path)
-        if model.get("slug")
+        if model.get("slug") and model.get("visibility") != "hide"
     }
 
 
@@ -374,8 +414,7 @@ def default_model_slug(models: list[ShimModel], include_chatgpt: bool | None = N
     if include_chatgpt is None:
         include_chatgpt = chatgpt_passthrough_available()
     if include_chatgpt:
-        cached = load_chatgpt_passthrough_catalog_models()
-        slugs = [slug for entry in cached if (slug := str(entry.get("slug") or "").strip())]
+        slugs = list(chatgpt_passthrough_display_names())
         if CHATGPT_MODEL_SLUG in slugs:
             return CHATGPT_MODEL_SLUG
         if slugs:

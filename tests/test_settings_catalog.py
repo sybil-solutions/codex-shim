@@ -955,6 +955,45 @@ def test_cli_start_refreshes_catalog_before_launching_daemon(tmp_path, auth_pres
     assert [m["slug"] for m in json.loads(catalog.read_text(encoding="utf-8"))["models"]] == ["gpt-start"]
 
 
+def test_router_uses_last_valid_catalog_when_cache_unreadable(tmp_path, monkeypatch, auth_present):
+    from codex_shim.settings import chatgpt_upstream_model, is_chatgpt_passthrough_slug
+
+    cache = tmp_path / "cache.json"
+    catalog = tmp_path / "custom_model_catalog.json"
+    monkeypatch.setattr("codex_shim.settings.DEFAULT_CODEX_MODELS_CACHE", cache)
+    monkeypatch.setattr("codex_shim.settings.DEFAULT_GENERATED_CATALOG", catalog)
+    cache.write_text(json.dumps({"models": [{"slug": "gpt-retained", "visibility": "list"}]}))
+    models = [_external_model("gpt-local", display_name="External", index=0)]
+    refresh_catalog_if_changed(models, catalog)
+    cache.write_text("{")
+    assert is_chatgpt_passthrough_slug("gpt-retained")
+    assert chatgpt_upstream_model("gpt-retained") == "gpt-retained"
+    assert not is_chatgpt_passthrough_slug("gpt-local")
+
+
+def test_hidden_internal_model_is_routable_but_never_selected_by_default(tmp_path, monkeypatch, auth_present):
+    from codex_shim.settings import chatgpt_passthrough_display_names, is_chatgpt_passthrough_slug
+
+    cache = tmp_path / "models_cache.json"
+    monkeypatch.setattr("codex_shim.settings.DEFAULT_CODEX_MODELS_CACHE", cache)
+    cache.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {"slug": "codex-internal", "visibility": "hide"},
+                    {"slug": "gpt-visible", "visibility": "list"},
+                ]
+            }
+        )
+    )
+    assert is_chatgpt_passthrough_slug("codex-internal")
+    assert list(chatgpt_passthrough_display_names()) == ["gpt-visible"]
+    assert default_model_slug([]) == "gpt-visible"
+    entries = build_catalog_payload([])["models"]
+    assert entries[0]["visibility"] == "hide"
+    assert not entries[0].get("isDefault")
+
+
 class ModelSettingsFixture:
     @staticmethod
     def one():

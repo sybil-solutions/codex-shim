@@ -28,6 +28,7 @@ from .cursor_passthrough import (
 )
 from .settings import (
     CHATGPT_MODEL_SLUG,
+    DEFAULT_GENERATED_CATALOG,
     DEFAULT_SETTINGS,
     DEFAULT_HOST,
     DEFAULT_PORT,
@@ -52,7 +53,7 @@ from .opencode_go import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_DIR = PROJECT_ROOT / ".codex-shim"
-CATALOG_PATH = RUNTIME_DIR / "custom_model_catalog.json"
+CATALOG_PATH = DEFAULT_GENERATED_CATALOG
 CONFIG_PATH = RUNTIME_DIR / "config.toml"
 PID_PATH = RUNTIME_DIR / "shim.pid"
 LOG_PATH = RUNTIME_DIR / "shim.log"
