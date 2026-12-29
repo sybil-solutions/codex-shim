@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+from collections import OrderedDict
 import json
 import re
 import secrets
@@ -9,7 +11,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from aiohttp import ClientSession, ClientTimeout, web
 
@@ -63,11 +65,38 @@ PICKER_TOKEN_HEADER = "X-Codex-Shim-Picker-Token"
 
 
 class ShimServer:
+    _MAX_RESPONSE_OWNERS = 512
+
     def __init__(self, settings_path: Path = DEFAULT_SETTINGS, host: str = DEFAULT_HOST):
         self.settings = ModelSettings(settings_path)
         self.host = host
         self.timeout = ClientTimeout(total=None, sock_connect=120, sock_read=None)
         self.picker_token = secrets.token_urlsafe(32)
+        self._response_owners: OrderedDict[str, str] = OrderedDict()
+
+    def _record_response_owner(self, response_id: Any, owner: str) -> None:
+        if not isinstance(response_id, str) or not response_id:
+            return
+        self._response_owners[response_id] = owner
+        self._response_owners.move_to_end(response_id)
+        while len(self._response_owners) > self._MAX_RESPONSE_OWNERS:
+            self._response_owners.popitem(last=False)
+
+    def _owner_for_route(self, route: ShimModel) -> str:
+        if route.is_responses:
+            return f"responses:{route.base_url}:{route.slug}"
+        if route.is_anthropic:
+            return f"anthropic:{route.base_url}:{route.slug}"
+        return f"chat:{route.base_url}:{route.slug}"
+
+    def _strip_cross_provider_previous_response_id(self, forwarded: dict[str, Any], owner: str) -> None:
+        prev_id = forwarded.get("previous_response_id")
+        if (
+            isinstance(prev_id, str)
+            and prev_id in self._response_owners
+            and self._response_owners[prev_id] != owner
+        ):
+            forwarded.pop("previous_response_id", None)
 
     def app(self) -> web.Application:
         allowed_hosts = build_allowed_hosts(self.host)
@@ -214,6 +243,10 @@ class ShimServer:
         body = await request.json()
         body = await self._maybe_apply_auto_router(body)
         route = self._route(body)
+        if route.is_responses:
+            raise web.HTTPBadGateway(
+                text=f"Model {route.slug} uses native Responses API routing and does not support this endpoint."
+            )
         if route.is_openai_chat:
             forwarded = dict(body)
             forwarded["model"] = route.model
@@ -228,6 +261,10 @@ class ShimServer:
     async def anthropic_messages(self, request: web.Request) -> web.StreamResponse:
         body = await request.json()
         route = self._route(body)
+        if route.is_responses:
+            raise web.HTTPBadGateway(
+                text=f"Model {route.slug} uses native Responses API routing and does not support this endpoint."
+            )
         if route.is_openai_chat:
             forwarded = anthropic_messages_to_chat(body, route.model, route.max_output_tokens)
             return await self._post_openai_chat_as_anthropic(request, route, forwarded)
@@ -258,9 +295,15 @@ class ShimServer:
                 response_model_override=model,
                 upstream_model=cursor_upstream_model(model),
             )
+        configured = self.settings.by_slug_or_model(model)
+        if configured is not None and configured.is_responses:
+            route = self._route(body)
+            return await self._post_openai_responses(request, route, body)
         if self._needs_image_gen(body) or self._needs_image_followup(body):
             return await self._chatgpt_passthrough(request, body, response_model_override=model)
         route = self._route(body)
+        if route.is_responses:
+            return await self._post_openai_responses(request, route, body)
         if route.is_openai_chat:
             forwarded = responses_to_chat(body, route.model)
             return await self._post_openai_chat(request, route, forwarded, as_responses=True)
@@ -292,6 +335,8 @@ class ShimServer:
                 force_non_stream=True,
             )
         route = self._route(body)
+        if route.is_responses:
+            return await self._post_openai_responses_compact(request, route, body)
         compact_body = _compact_request_body(body, route.model)
         if route.is_openai_chat:
             forwarded = responses_to_chat(compact_body, route.model)
@@ -485,6 +530,7 @@ class ShimServer:
         if not access_token:
             raise web.HTTPUnauthorized(text="auth.json has no access_token")
         forwarded = _sanitize_chatgpt_passthrough_body(body)
+        self._strip_cross_provider_previous_response_id(forwarded, "chatgpt")
         forwarded["model"] = upstream_model or CHATGPT_MODEL_SLUG
         headers = {
             "Authorization": f"Bearer {access_token}",
@@ -502,10 +548,13 @@ class ShimServer:
                 return await _error_response(upstream)
             if not forwarded.get("stream"):
                 payload = await upstream.json(content_type=None)
+                if isinstance(payload, dict) and payload.get("id"):
+                    self._record_response_owner(payload["id"], "chatgpt")
                 _rewrite_response_model(payload, response_model_override)
                 return web.json_response(payload)
             response = _sse_response()
             await response.prepare(request)
+            aborted = False
             try:
                 if response_model_override:
                     async for line in _sse_lines(upstream):
@@ -517,20 +566,52 @@ class ShimServer:
                         except json.JSONDecodeError:
                             await _safe_write(response, f"data: {line}\n\n".encode())
                             continue
+                        response_id = _extract_response_id(payload)
+                        if response_id:
+                            self._record_response_owner(response_id, "chatgpt")
                         _rewrite_response_model(payload, response_model_override)
                         await _write_sse(response, payload)
                 else:
+                    sse_buf = b""
                     async for chunk in upstream.content.iter_chunked(4096):
+                        sse_buf = self._record_response_ids_from_sse_chunk(sse_buf + chunk, "chatgpt")
                         await _safe_write(response, chunk)
             except ClientDisconnected:
-                pass
+                aborted = True
+                upstream.close()
+            except asyncio.CancelledError:
+                aborted = True
+                upstream.close()
+                raise
             finally:
-                upstream.release()
-            try:
-                await response.write_eof()
-            except Exception:
-                pass
+                if aborted:
+                    upstream.close()
+                else:
+                    upstream.release()
+            if not aborted:
+                try:
+                    await response.write_eof()
+                except Exception:
+                    pass
             return response
+
+    def _record_response_ids_from_sse_chunk(self, buffer: bytes, owner: str) -> bytes:
+        while b"\n" in buffer:
+            raw, buffer = buffer.split(b"\n", 1)
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if not data or data == "[DONE]":
+                continue
+            try:
+                payload = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            response_id = _extract_response_id(payload)
+            if response_id:
+                self._record_response_owner(response_id, owner)
+        return buffer
 
     async def _chatgpt_compact_passthrough(
         self,
@@ -549,6 +630,7 @@ class ShimServer:
         if not access_token:
             raise web.HTTPUnauthorized(text="auth.json has no access_token")
         forwarded = _sanitize_chatgpt_passthrough_body(body)
+        self._strip_cross_provider_previous_response_id(forwarded, "chatgpt")
         original_model = str(forwarded.get("model") or "")
         forwarded["model"] = upstream_model or CHATGPT_MODEL_SLUG
         forwarded.pop("stream", None)
@@ -567,6 +649,8 @@ class ShimServer:
             if upstream.status >= 400:
                 return await _error_response(upstream)
             payload = await upstream.json(content_type=None)
+        if isinstance(payload, dict) and payload.get("id"):
+            self._record_response_owner(payload["id"], "chatgpt")
         _rewrite_response_model(payload, original_model or None)
         return web.json_response(payload)
 
@@ -747,6 +831,67 @@ class ShimServer:
             raise web.HTTPUnauthorized(text=_missing_api_key_message(route))
         return route
 
+    async def _post_openai_responses(
+        self, request: web.Request, route: ShimModel, body: dict[str, Any]
+    ) -> web.StreamResponse:
+        owner = self._owner_for_route(route)
+        url = _join_responses_url(route.base_url)
+        forwarded = _sanitize_chatgpt_passthrough_body(body)
+        forwarded["model"] = route.model
+        if route.max_output_tokens is not None and "max_output_tokens" not in forwarded:
+            forwarded["max_output_tokens"] = route.max_output_tokens
+        self._strip_cross_provider_previous_response_id(forwarded, owner)
+        headers = _openai_headers(route)
+        headers.setdefault(
+            "Accept",
+            "text/event-stream" if forwarded.get("stream") else "application/json",
+        )
+        _dump_debug_request(route.slug, url, forwarded)
+        async with ClientSession(timeout=self.timeout) as session:
+            upstream = await session.post(url, json=forwarded, headers=headers, allow_redirects=False)
+            if 300 <= upstream.status < 400:
+                raise web.HTTPBadGateway(text="Use the final Responses URL instead of a redirect.")
+            if upstream.status >= 400:
+                return await _error_response(upstream, slug=route.slug)
+            if forwarded.get("stream"):
+                return await self._stream_raw_sse(
+                    request,
+                    upstream,
+                    route.slug,
+                    mode="responses",
+                    source_model=route.model,
+                    on_response_id=lambda rid: self._record_response_owner(rid, owner),
+                )
+            payload = await upstream.json(content_type=None)
+        if isinstance(payload, dict) and payload.get("id"):
+            self._record_response_owner(payload["id"], owner)
+        _rewrite_response_model(payload, route.slug, source_model=route.model)
+        return web.json_response(payload)
+
+    async def _post_openai_responses_compact(
+        self, request: web.Request, route: ShimModel, body: dict[str, Any]
+    ) -> web.StreamResponse:
+        owner = self._owner_for_route(route)
+        url = _join_responses_url(route.base_url, "/compact")
+        forwarded = _sanitize_chatgpt_passthrough_body(body)
+        forwarded["model"] = route.model
+        forwarded.pop("stream", None)
+        self._strip_cross_provider_previous_response_id(forwarded, owner)
+        headers = _openai_headers(route)
+        headers.setdefault("Accept", "application/json")
+        _dump_debug_request(route.slug, url, forwarded)
+        async with ClientSession(timeout=self.timeout) as session:
+            upstream = await session.post(url, json=forwarded, headers=headers, allow_redirects=False)
+            if 300 <= upstream.status < 400:
+                raise web.HTTPBadGateway(text="Use the final Responses URL instead of a redirect.")
+            if upstream.status >= 400:
+                return await _error_response(upstream, slug=route.slug)
+            payload = await upstream.json(content_type=None)
+        if isinstance(payload, dict) and payload.get("id"):
+            self._record_response_owner(payload["id"], owner)
+        _rewrite_response_model(payload, route.slug, source_model=route.model)
+        return web.json_response(payload)
+
     async def _post_openai_chat(
         self, request: web.Request, route: ShimModel, body: dict[str, Any], as_responses: bool
     ) -> web.StreamResponse:
@@ -763,6 +908,8 @@ class ShimServer:
         if as_responses:
             tool_types = _build_tool_types(body)
             payload = chat_completion_to_response(payload, route.slug, tool_types)
+            if isinstance(payload, dict) and payload.get("id"):
+                self._record_response_owner(payload["id"], self._owner_for_route(route))
             intercepted = _maybe_intercept_web_search(payload)
             return web.json_response(intercepted or payload)
         return web.json_response(payload)
@@ -797,6 +944,8 @@ class ShimServer:
         if as_responses:
             tool_types = _build_tool_types(body)
             payload = anthropic_to_response(payload, route.slug, tool_types)
+            if isinstance(payload, dict) and payload.get("id"):
+                self._record_response_owner(payload["id"], self._owner_for_route(route))
             intercepted = _maybe_intercept_web_search(payload)
             return web.json_response(intercepted or payload)
         return web.json_response(anthropic_to_chat_response(payload, route.slug))
@@ -825,6 +974,7 @@ class ShimServer:
         if as_responses:
             tool_types = _build_tool_types(body) if body else {}
             state = ResponsesStreamState(route.slug, tool_types)
+            self._record_response_owner(state.response_id, self._owner_for_route(route))
         try:
             if as_responses:
                 await state.start(response)
@@ -888,6 +1038,7 @@ class ShimServer:
         if as_responses:
             tool_types = _build_tool_types(body) if body else {}
             state = ResponsesStreamState(route.slug, tool_types)
+            self._record_response_owner(state.response_id, self._owner_for_route(route))
         try:
             if as_responses:
                 await state.start(response)
@@ -916,11 +1067,44 @@ class ShimServer:
             pass
         return response
 
-    async def _stream_raw_sse(self, request: web.Request, upstream, model_slug: str | None = None) -> web.StreamResponse:
+    async def _stream_raw_sse(
+        self,
+        request: web.Request,
+        upstream,
+        model_slug: str | None = None,
+        *,
+        mode: str = "anthropic",
+        source_model: str | None = None,
+        on_response_id=None,
+    ) -> web.StreamResponse:
         response = _sse_response()
         await response.prepare(request)
+        aborted = False
         try:
             async for line in _sse_lines(upstream):
+                if mode == "responses":
+                    if line == "[DONE]":
+                        await _safe_write(response, b"data: [DONE]\n\n")
+                        break
+                    try:
+                        payload = json.loads(line)
+                    except json.JSONDecodeError:
+                        await _safe_write(response, f"data: {line}\n\n".encode())
+                        continue
+                    if isinstance(payload, dict):
+                        if on_response_id is not None:
+                            response_id = _extract_response_id(payload)
+                            if response_id:
+                                on_response_id(response_id)
+                        _rewrite_response_model(
+                            payload,
+                            model_slug,
+                            source_model=source_model or CHATGPT_MODEL_SLUG,
+                        )
+                        await _write_sse(response, payload)
+                    else:
+                        await _safe_write(response, f"data: {line}\n\n".encode())
+                    continue
                 if model_slug and line.startswith("{"):
                     try:
                         event = json.loads(line)
@@ -934,13 +1118,22 @@ class ShimServer:
                         pass
                 await _safe_write(response, f"data: {line}\n\n".encode())
         except ClientDisconnected:
-            pass
+            aborted = True
+            upstream.close()
+        except asyncio.CancelledError:
+            aborted = True
+            upstream.close()
+            raise
         finally:
-            upstream.release()
-        try:
-            await response.write_eof()
-        except Exception:
-            pass
+            if aborted:
+                upstream.close()
+            else:
+                upstream.release()
+        if not aborted:
+            try:
+                await response.write_eof()
+            except Exception:
+                pass
         return response
 
 
@@ -979,17 +1172,38 @@ def _has_shim_encrypted_content(value: dict[str, Any]) -> bool:
     return isinstance(encrypted_content, str) and encrypted_content.startswith(SHIM_ENCRYPTED_CONTENT_PREFIX)
 
 
-def _rewrite_response_model(payload: Any, model: str | None) -> None:
+def _extract_response_id(payload: Any) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    nested = payload.get("response")
+    if isinstance(nested, dict) and isinstance(nested.get("id"), str) and nested["id"]:
+        return nested["id"]
+    if payload.get("object") == "response" and isinstance(payload.get("id"), str) and payload["id"]:
+        return payload["id"]
+    return None
+
+
+def _rewrite_response_model(
+    payload: Any,
+    model: str | None,
+    *,
+    source_model: str = CHATGPT_MODEL_SLUG,
+) -> None:
     if not model:
         return
     if isinstance(payload, dict):
-        if payload.get("model") == CHATGPT_MODEL_SLUG:
+        current = payload.get("model")
+        if current == source_model or (
+            source_model != CHATGPT_MODEL_SLUG
+            and payload.get("object") == "response"
+            and "model" in payload
+        ):
             payload["model"] = model
         for value in payload.values():
-            _rewrite_response_model(value, model)
+            _rewrite_response_model(value, model, source_model=source_model)
     elif isinstance(payload, list):
         for item in payload:
-            _rewrite_response_model(item, model)
+            _rewrite_response_model(item, model, source_model=source_model)
 
 
 class AnthropicMessagesStreamState:
@@ -1939,6 +2153,16 @@ def _join_url(base_url: str, endpoint: str) -> str:
     return urljoin(base + "/", "v1" + endpoint)
 
 
+def _join_responses_url(base_url: str, suffix: str = "") -> str:
+    parts = urlsplit(base_url.strip())
+    path = parts.path.rstrip("/")
+    if not path.endswith("/responses"):
+        path = f"{path}/responses"
+    if suffix:
+        path = f"{path}{suffix}"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
+
+
 def _openai_headers(route: ShimModel) -> dict[str, str]:
     headers = {"Content-Type": "application/json", **route.extra_headers}
     if route.api_key:
@@ -2207,6 +2431,10 @@ async def _anthropic_error_response(upstream) -> web.Response:
 
 def _missing_api_key_message(route: ShimModel) -> str:
     env_name = route.raw.get("api_key_env") or route.raw.get("apiKeyEnv")
+    if not env_name:
+        raw_key = str(route.raw.get("api_key") or route.raw.get("apiKey") or "").strip()
+        if raw_key.startswith("${") and raw_key.endswith("}"):
+            env_name = raw_key[2:-1].strip()
     if env_name:
         return f"Model {route.slug} has no API key. Set {env_name} or add api_key/apiKey for this model."
     return f"Model {route.slug} has no API key. Add api_key/apiKey or api_key_env/apiKeyEnv for this model."
