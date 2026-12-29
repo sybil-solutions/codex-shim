@@ -36,7 +36,6 @@ from .settings import (
     available_model_slugs,
     chatgpt_passthrough_available,
     chatgpt_passthrough_display_names,
-    chatgpt_passthrough_slugs,
     byok_model_has_credentials,
     chatgpt_upstream_model,
     is_chatgpt_passthrough_slug,
@@ -155,7 +154,7 @@ class ShimServer:
             valid.add(router_config.slug)
             display_for[router_config.slug] = router_config.display_name
         if chatgpt_passthrough_available():
-            valid.update(chatgpt_passthrough_slugs())
+            valid.update(chatgpt_passthrough_display_names())
             display_for.update(chatgpt_passthrough_display_names())
         if cursor_passthrough_available():
             valid.update(cursor_passthrough_display_names())
@@ -172,7 +171,7 @@ class ShimServer:
         models = usable_byok_models(self.settings.load())
         chatgpt_ok = chatgpt_passthrough_available()
         cursor_ok = cursor_passthrough_available()
-        passthrough_count = len(chatgpt_passthrough_slugs()) if chatgpt_ok else 0
+        passthrough_count = len(chatgpt_passthrough_display_names()) if chatgpt_ok else 0
         if cursor_ok:
             passthrough_count += len(cursor_passthrough_display_names())
         count = len(models) + passthrough_count
@@ -195,7 +194,7 @@ class ShimServer:
         if chatgpt_passthrough_available():
             data.extend(
                 {"id": slug, "object": "model", "created": now, "owned_by": "chatgpt"}
-                for slug in sorted(chatgpt_passthrough_slugs())
+                for slug in sorted(chatgpt_passthrough_display_names())
             )
         if cursor_passthrough_available():
             data.extend(

@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import tempfile
 
 from . import router as router_module
 from .settings import (
     CHATGPT_MODEL_SLUG,
+    FALLBACK_CHATGPT_DISPLAY_NAMES,
+    FALLBACK_CHATGPT_PASSTHROUGH_SLUGS,
     PROVIDER_NAME,
     ShimModel,
+    _load_existing_catalog_gpt_entries,
+    _minimal_chatgpt_passthrough_entry,
     available_model_slugs,
     chatgpt_passthrough_available,
     default_model_slug,
-    load_chatgpt_passthrough_catalog_models,
-    _minimal_chatgpt_passthrough_entry,
+    load_cached_chatgpt_models,
     usable_byok_models,
 )
 from .cursor_passthrough import cursor_catalog_entry, cursor_passthrough_available
@@ -73,25 +78,80 @@ def catalog_entry(model: ShimModel) -> dict:
     }
 
 
-def chatgpt_passthrough_entries() -> list[dict]:
-    """Catalog entries for GPT models routed through ChatGPT passthrough."""
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` via a same-directory temp file and ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(text)
+            tmp.flush()
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _normalize_chatgpt_entries(raw_entries: list[dict]) -> list[dict]:
     entries: list[dict] = []
-    for raw in load_chatgpt_passthrough_catalog_models():
+    for raw in raw_entries:
         slug = str(raw.get("slug") or "")
         display_name = str(raw.get("display_name") or slug)
         entry = {
             **_minimal_chatgpt_passthrough_entry(slug, display_name),
             **raw,
         }
-        entry["visibility"] = "list"
+        # Hidden internal models must stay routable without appearing in the picker.
+        if entry.get("visibility") == "hide":
+            entry.pop("isDefault", None)
         entry.setdefault("available_in_plans", PLAN_TIERS)
         entry.setdefault("minimal_client_version", "0.0.1")
         entry.setdefault("supported_in_api", True)
-        if entry.get("slug") == CHATGPT_MODEL_SLUG:
+        if entry.get("slug") == CHATGPT_MODEL_SLUG and entry.get("visibility") != "hide":
             entry["isDefault"] = True
             entry["priority"] = max(int(entry.get("priority") or 0), 10000)
         entries.append(entry)
     return entries
+
+
+def chatgpt_passthrough_entries(
+    cache_path: Path | None = None,
+    *,
+    fallback_catalog_path: Path | None = None,
+    exclude_slugs: set[str] | None = None,
+) -> list[dict]:
+    """Catalog entries for GPT models routed through ChatGPT passthrough."""
+    raw_entries, source = load_cached_chatgpt_models(cache_path)
+    if source == "cache":
+        return _normalize_chatgpt_entries(raw_entries)
+    if fallback_catalog_path is not None:
+        existing = _load_existing_catalog_gpt_entries(
+            fallback_catalog_path,
+            exclude_slugs=exclude_slugs,
+        )
+        if existing:
+            return _normalize_chatgpt_entries(existing)
+    fallback = [
+        _minimal_chatgpt_passthrough_entry(
+            slug,
+            FALLBACK_CHATGPT_DISPLAY_NAMES.get(slug, slug),
+        )
+        for slug in FALLBACK_CHATGPT_PASSTHROUGH_SLUGS
+    ]
+    return _normalize_chatgpt_entries(fallback)
 
 
 def chatgpt_passthrough_entry() -> dict:
@@ -102,21 +162,83 @@ def chatgpt_passthrough_entry() -> dict:
     return chatgpt_passthrough_entries()[0]
 
 
-def write_catalog(models: list[ShimModel], path: Path, router_config=None) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def build_catalog_payload(
+    models: list[ShimModel],
+    *,
+    router_config=None,
+    cache_path: Path | None = None,
+    existing_catalog_path: Path | None = None,
+) -> dict:
+    """Build the merged catalog payload with deterministic slug deduplication."""
     entries: list[dict] = []
+    seen_slugs: set[str] = set()
+
+    def _append(entry: dict) -> None:
+        slug = str(entry.get("slug") or "").strip()
+        if not slug or slug in seen_slugs:
+            return
+        seen_slugs.add(slug)
+        entries.append(entry)
+
     if router_config is not None and router_module.router_is_active(router_config, available_model_slugs(models)):
-        entries.append(router_module.router_catalog_entry(router_config))
+        _append(router_module.router_catalog_entry(router_config))
     if chatgpt_passthrough_available():
-        entries.extend(chatgpt_passthrough_entries())
+        for entry in chatgpt_passthrough_entries(
+            cache_path=cache_path,
+            fallback_catalog_path=existing_catalog_path,
+            exclude_slugs={m.slug for m in models},
+        ):
+            _append(entry)
     if cursor_passthrough_available():
         entry = cursor_catalog_entry()
         entry["isDefault"] = not chatgpt_passthrough_available()
-        entries.append(entry)
-    entries.extend(catalog_entry(model) for model in usable_byok_models(models))
-    payload = {"models": entries}
-    path.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n")
+        _append(entry)
+    for model in usable_byok_models(models):
+        _append(catalog_entry(model))
+    return {"models": entries}
+
+
+def write_catalog(
+    models: list[ShimModel],
+    path: Path,
+    router_config=None,
+    *,
+    cache_path: Path | None = None,
+) -> Path:
+    payload = build_catalog_payload(
+        models,
+        router_config=router_config,
+        cache_path=cache_path,
+        existing_catalog_path=path,
+    )
+    text = json.dumps(payload, indent=2, sort_keys=False) + "\n"
+    _atomic_write_text(path, text)
     return path
+
+
+def refresh_catalog_if_changed(
+    models: list[ShimModel],
+    path: Path,
+    router_config=None,
+    *,
+    cache_path: Path | None = None,
+) -> bool:
+    """Atomically rewrite ``path`` only when the rendered catalog text changes."""
+    payload = build_catalog_payload(
+        models,
+        router_config=router_config,
+        cache_path=cache_path,
+        existing_catalog_path=path,
+    )
+    text = json.dumps(payload, indent=2, sort_keys=False) + "\n"
+    if path.exists():
+        try:
+            if path.read_text(encoding="utf-8") == text:
+                return False
+        except (OSError, UnicodeDecodeError):
+            pass
+    _atomic_write_text(path, text)
+    return True
 
 
 def write_config(models: list[ShimModel], path: Path, catalog_path: Path, port: int) -> Path:

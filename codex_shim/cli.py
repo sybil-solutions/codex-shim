@@ -20,7 +20,7 @@ import struct
 from urllib.request import urlopen
 
 from . import router as router_module
-from .catalog import _toml_escape, codex_config_overrides, write_catalog, write_config
+from .catalog import _toml_escape, codex_config_overrides, refresh_catalog_if_changed, write_config
 from .cursor_passthrough import (
     cursor_passthrough_available,
     cursor_passthrough_display_names,
@@ -28,6 +28,7 @@ from .cursor_passthrough import (
 )
 from .settings import (
     CHATGPT_MODEL_SLUG,
+    DEFAULT_GENERATED_CATALOG,
     DEFAULT_SETTINGS,
     DEFAULT_HOST,
     DEFAULT_PORT,
@@ -52,7 +53,7 @@ from .opencode_go import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_DIR = PROJECT_ROOT / ".codex-shim"
-CATALOG_PATH = RUNTIME_DIR / "custom_model_catalog.json"
+CATALOG_PATH = DEFAULT_GENERATED_CATALOG
 CONFIG_PATH = RUNTIME_DIR / "config.toml"
 PID_PATH = RUNTIME_DIR / "shim.pid"
 LOG_PATH = RUNTIME_DIR / "shim.log"
@@ -531,7 +532,7 @@ def generate(settings_path: Path, port: int) -> None:
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     router_config = router_module.load_router_config(Path(settings_path).expanduser())
-    write_catalog(models, CATALOG_PATH, router_config=router_config)
+    refresh_catalog_if_changed(models, CATALOG_PATH, router_config=router_config)
     write_config(models, CONFIG_PATH, CATALOG_PATH, port)
     print(f"Generated {len(models)} model entries:")
     if _active_router(models, settings_path) is not None:
@@ -618,10 +619,27 @@ def list_models(settings_path: Path) -> int:
     return 0
 
 
+def _refresh_catalog_gracefully(settings_path: Path) -> None:
+    expanded = Path(settings_path).expanduser()
+    try:
+        models = ModelSettings(expanded).load()
+    except (OSError, json.JSONDecodeError, ValueError):
+        return
+    try:
+        router_config = router_module.load_router_config(expanded)
+    except (OSError, json.JSONDecodeError, ValueError):
+        router_config = None
+    try:
+        refresh_catalog_if_changed(models, CATALOG_PATH, router_config=router_config)
+    except OSError:
+        return
+
+
 def start(settings_path: Path, port: int) -> int:
     if _pid_running(_read_pid()):
         print(f"Shim already running with pid {_read_pid()}.")
         return 0
+    _refresh_catalog_gracefully(settings_path)
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     log = LOG_PATH.open("ab")
     cmd = [
