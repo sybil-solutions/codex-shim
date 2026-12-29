@@ -645,3 +645,171 @@ class ModelSettingsFixture:
             )
         )
         return ModelSettings(path).load()[0]
+
+
+def test_wire_api_responses_opts_openai_models_into_native_responses(tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "chat-default",
+                        "model": "vendor/chat",
+                        "provider": "openai",
+                        "base_url": "https://api.example.invalid/v1",
+                        "api_key": "k1",
+                    },
+                    {
+                        "slug": "resp-snake",
+                        "model": "vendor/resp-1",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "api_key": "k2",
+                    },
+                    {
+                        "slug": "resp-camel",
+                        "model": "vendor/resp-2",
+                        "provider": "generic-chat-completion-api",
+                        "wireApi": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "api_key": "k3",
+                    },
+                ]
+            }
+        )
+    )
+    chat_default, resp_snake, resp_camel = ModelSettings(settings).load()
+    assert chat_default.is_responses is False
+    assert chat_default.is_openai_chat is True
+    assert resp_snake.is_responses is True
+    assert resp_snake.is_openai_chat is False
+    assert resp_camel.is_responses is True
+    assert resp_camel.is_openai_chat is False
+
+
+@pytest.mark.parametrize("provider", ["openai-responses", "responses", "generic-responses-api"])
+def test_responses_provider_aliases_enable_native_responses(tmp_path, provider):
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "alias-model",
+                        "model": "vendor/model",
+                        "provider": provider,
+                        "base_url": "https://api.example.invalid/oai",
+                        "api_key": "k",
+                    }
+                ]
+            }
+        )
+    )
+    [model] = ModelSettings(settings).load()
+    assert model.is_responses is True
+    assert model.is_openai_chat is False
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {
+            "model": "bad-wire",
+            "provider": "openai",
+            "wire_api": "grpc",
+            "base_url": "https://api.example.invalid/v1",
+        },
+        {
+            "model": "bad-combo-anthropic",
+            "provider": "anthropic",
+            "wire_api": "responses",
+            "base_url": "https://api.example.invalid/v1",
+        },
+        {
+            "model": "bad-combo-responses",
+            "provider": "openai-responses",
+            "wire_api": "chat",
+            "base_url": "https://api.example.invalid/v1",
+        },
+    ],
+)
+def test_invalid_wire_api_raises_value_error(tmp_path, row):
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"models": [row]}))
+    with pytest.raises(ValueError):
+        ModelSettings(settings).load()
+
+
+def test_native_responses_and_env_placeholders_do_not_inherit_cursor_key(monkeypatch, tmp_path):
+    cursor_key_file = tmp_path / "cursor-api-key"
+    cursor_key_file.write_text("cursor-file-secret")
+    monkeypatch.setattr("codex_shim.settings.DEFAULT_CURSOR_API_KEY_FILE", cursor_key_file)
+    monkeypatch.setenv("CURSOR_API_KEY", "cursor-env-secret")
+    monkeypatch.delenv("MISSING_ROUTE_KEY", raising=False)
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "resp-no-key",
+                        "model": "vendor/m1",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                    },
+                    {
+                        "slug": "resp-env-missing",
+                        "model": "vendor/m2",
+                        "provider": "openai-responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "api_key_env": "MISSING_ROUTE_KEY",
+                    },
+                    {
+                        "slug": "resp-placeholder-missing",
+                        "model": "vendor/m3",
+                        "provider": "openai-responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "api_key": "${MISSING_ROUTE_KEY}",
+                    },
+                    {
+                        "slug": "chat-placeholder-missing",
+                        "model": "vendor/m4",
+                        "provider": "openai",
+                        "base_url": "https://api.example.invalid/v1",
+                        "api_key": "${MISSING_ROUTE_KEY}",
+                    },
+                    {
+                        "slug": "cursor-chat",
+                        "model": "composer-2.5",
+                        "provider": "openai",
+                        "base_url": "https://cursor-api.example.invalid/v1",
+                    },
+                ]
+            }
+        )
+    )
+    models = {m.slug: m for m in ModelSettings(settings).load()}
+    assert models["resp-no-key"].api_key == ""
+    assert models["resp-env-missing"].api_key == ""
+    assert models["resp-placeholder-missing"].api_key == ""
+    assert models["chat-placeholder-missing"].api_key == ""
+    assert models["cursor-chat"].api_key == "cursor-file-secret"
+
+
+def test_saved_dotted_route_and_utf8_bom(tmp_path):
+    path = tmp_path / "models.json"
+    row = {
+        "slug": "vendor-v4.1",
+        "model": "vendor/v4.1",
+        "provider": "responses",
+        "base_url": "https://example.invalid",
+        "display_name": "Version 4.1",
+    }
+    path.write_text(json.dumps({"models": [row]}, ensure_ascii=False), encoding="utf-8-sig")
+    settings = ModelSettings(path)
+    assert settings.by_slug_or_model("vendor-v4.1").display_name == "Version 4.1"
+    assert catalog_entry(settings.load()[0])["slug"] == "vendor-v4.1"
+

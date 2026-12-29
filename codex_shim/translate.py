@@ -8,7 +8,35 @@ from typing import Any
 THINK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 
 SHIM_ENCRYPTED_CONTENT_PREFIX = "anthropic-thinking-v1:"
+SHIM_COMPACTION_CONTENT_PREFIX = "codex-shim-compaction-v1:"
 _THINKING_MAGIC = SHIM_ENCRYPTED_CONTENT_PREFIX
+
+
+def encode_shim_compaction(summary: str, *, owner: str = "") -> str:
+    import base64
+
+    payload = {"v": 1, "summary": summary, "owner": owner}
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return SHIM_COMPACTION_CONTENT_PREFIX + base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def decode_shim_compaction(encoded: Any) -> dict[str, Any] | None:
+    import base64
+
+    if not isinstance(encoded, str) or not encoded.startswith(SHIM_COMPACTION_CONTENT_PREFIX):
+        return None
+    blob = encoded[len(SHIM_COMPACTION_CONTENT_PREFIX) :]
+    try:
+        raw = base64.urlsafe_b64decode(blob.encode("ascii"))
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    summary = data.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        return None
+    return {"v": data.get("v", 1), "summary": summary.strip(), "owner": str(data.get("owner") or "")}
 
 
 def _decode_thinking_blob(encoded: Any) -> dict[str, Any] | None:
@@ -504,6 +532,19 @@ def _responses_input_to_messages(value: Any) -> list[dict[str, Any]]:
             messages.append({"role": "tool", "tool_call_id": item.get("call_id"), "content": _content_to_text(output)})
             if _has_visual_content(output):
                 messages.append({"role": "user", "content": _visual_feedback_chat_content(output, item.get("call_id"))})
+        elif item_type in {"compaction", "context_compaction"}:
+            decoded = decode_shim_compaction(item.get("encrypted_content"))
+            if decoded is not None:
+                flush_pending_assistant_tool_calls()
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "[Compacted conversation summary — earlier completed actions do not need to be replayed]\n"
+                            f"{decoded['summary']}"
+                        ),
+                    }
+                )
         elif item_type == "reasoning":
             # For Chat-Completions upstreams reasoning is informational only.
             # We keep it as a marker so the Anthropic translator can reattach

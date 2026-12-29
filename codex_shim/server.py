@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+from collections import OrderedDict
 import json
 import re
 import secrets
@@ -9,8 +11,9 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
+import aiohttp
 from aiohttp import ClientSession, ClientTimeout, web
 
 from .cursor_passthrough import (
@@ -43,6 +46,7 @@ from .settings import (
     usable_byok_models,
 )
 from .translate import (
+    SHIM_COMPACTION_CONTENT_PREFIX,
     SHIM_ENCRYPTED_CONTENT_PREFIX,
     anthropic_messages_to_chat,
     anthropic_to_chat_response,
@@ -50,6 +54,8 @@ from .translate import (
     chat_completion_to_anthropic_message,
     chat_completion_to_response,
     chat_to_anthropic,
+    decode_shim_compaction,
+    encode_shim_compaction,
     normalize_responses_usage,
     responses_to_anthropic,
     responses_to_chat,
@@ -63,11 +69,120 @@ PICKER_TOKEN_HEADER = "X-Codex-Shim-Picker-Token"
 
 
 class ShimServer:
+    _MAX_RESPONSE_OWNERS = 512
+
     def __init__(self, settings_path: Path = DEFAULT_SETTINGS, host: str = DEFAULT_HOST):
         self.settings = ModelSettings(settings_path)
         self.host = host
         self.timeout = ClientTimeout(total=None, sock_connect=120, sock_read=None)
         self.picker_token = secrets.token_urlsafe(32)
+        self._response_owners: OrderedDict[str, str] = OrderedDict()
+        self._compaction_owners: OrderedDict[str, str] = OrderedDict()
+        self._reasoning_owners: OrderedDict[str, str] = OrderedDict()
+        self._native_compact_support: dict[str, bool] = {}
+
+    def _record_response_owner(self, response_id: Any, owner: str) -> None:
+        if not isinstance(response_id, str) or not response_id:
+            return
+        self._response_owners[response_id] = owner
+        self._response_owners.move_to_end(response_id)
+        while len(self._response_owners) > self._MAX_RESPONSE_OWNERS:
+            self._response_owners.popitem(last=False)
+
+    def _record_compaction_owner(self, item_id: Any, owner: str) -> None:
+        if not isinstance(item_id, str) or not item_id:
+            return
+        self._compaction_owners[item_id] = owner
+        self._compaction_owners.move_to_end(item_id)
+        while len(self._compaction_owners) > self._MAX_RESPONSE_OWNERS:
+            self._compaction_owners.popitem(last=False)
+
+    def _record_reasoning_owner(self, item_id: Any, owner: str) -> None:
+        if not isinstance(item_id, str) or not item_id:
+            return
+        self._reasoning_owners[item_id] = owner
+        self._reasoning_owners.move_to_end(item_id)
+        while len(self._reasoning_owners) > self._MAX_RESPONSE_OWNERS:
+            self._reasoning_owners.popitem(last=False)
+
+    def _record_opaque_owners_from_output(self, output: Any, owner: str) -> None:
+        if not isinstance(output, list):
+            return
+        for item in output:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            if item_type in {"compaction", "context_compaction"} and not decode_shim_compaction(
+                item.get("encrypted_content")
+            ):
+                self._record_compaction_owner(item.get("id"), owner)
+            elif (
+                item_type == "reasoning"
+                and isinstance(item.get("encrypted_content"), str)
+                and item["encrypted_content"]
+                and not _has_shim_encrypted_content(item)
+            ):
+                self._record_reasoning_owner(item.get("id"), owner)
+
+    def _record_opaque_owners_from_sse_payload(self, payload: Any, owner: str) -> None:
+        if not isinstance(payload, dict):
+            return
+        item = payload.get("item")
+        if isinstance(item, dict):
+            self._record_opaque_owners_from_output([item], owner)
+        resp_obj = payload.get("response")
+        if isinstance(resp_obj, dict) and isinstance(resp_obj.get("output"), list):
+            self._record_opaque_owners_from_output(resp_obj["output"], owner)
+
+    def _strip_foreign_opaque_items(self, forwarded: dict[str, Any], owner: str) -> None:
+        items = forwarded.get("input")
+        if not isinstance(items, list):
+            return
+        kept: list[Any] = []
+        for item in items:
+            if isinstance(item, dict):
+                item_type = item.get("type")
+                item_id = item.get("id")
+                if (
+                    item_type in {"compaction", "context_compaction"}
+                    and isinstance(item_id, str)
+                    and item_id in self._compaction_owners
+                    and self._compaction_owners[item_id] != owner
+                ):
+                    continue
+                if (
+                    item_type == "reasoning"
+                    and item.get("encrypted_content")
+                    and isinstance(item_id, str)
+                    and item_id in self._reasoning_owners
+                    and self._reasoning_owners[item_id] != owner
+                ):
+                    continue
+            kept.append(item)
+        forwarded["input"] = kept
+
+    async def _reject_websocket_upgrade(self, request: web.Request) -> web.Response:
+        if request.headers.get("Upgrade"):
+            return web.Response(status=426, text="WebSocket upgrade not supported; use HTTP SSE.")
+        return web.Response(status=405, text="Method Not Allowed")
+
+    def _owner_for_route(self, route: ShimModel) -> str:
+        if route.is_responses:
+            return f"responses:{route.base_url}:{route.slug}"
+        if route.is_anthropic:
+            return f"anthropic:{route.base_url}:{route.slug}"
+        return f"chat:{route.base_url}:{route.slug}"
+
+    def _strip_cross_provider_previous_response_id(self, forwarded: dict[str, Any], owner: str) -> None:
+        prev_id = forwarded.get("previous_response_id")
+        if (
+            isinstance(prev_id, str)
+            and (
+                prev_id.startswith("resp_shim_compact_")
+                or (prev_id in self._response_owners and self._response_owners[prev_id] != owner)
+            )
+        ):
+            forwarded.pop("previous_response_id", None)
 
     def app(self) -> web.Application:
         allowed_hosts = build_allowed_hosts(self.host)
@@ -79,6 +194,7 @@ class ShimServer:
         app.router.add_get("/v1/models", self.models)
         app.router.add_post("/v1/chat/completions", self.chat_completions)
         app.router.add_post("/v1/messages", self.anthropic_messages)
+        app.router.add_get("/v1/responses", self._reject_websocket_upgrade)
         app.router.add_post("/v1/responses", self.responses)
         app.router.add_post("/v1/responses/compact", self.responses_compact)
         app.router.add_get("/picker", self.picker_page)
@@ -214,6 +330,10 @@ class ShimServer:
         body = await request.json()
         body = await self._maybe_apply_auto_router(body)
         route = self._route(body)
+        if route.is_responses:
+            raise web.HTTPBadGateway(
+                text=f"Model {route.slug} uses native Responses API routing and does not support this endpoint."
+            )
         if route.is_openai_chat:
             forwarded = dict(body)
             forwarded["model"] = route.model
@@ -228,6 +348,10 @@ class ShimServer:
     async def anthropic_messages(self, request: web.Request) -> web.StreamResponse:
         body = await request.json()
         route = self._route(body)
+        if route.is_responses:
+            raise web.HTTPBadGateway(
+                text=f"Model {route.slug} uses native Responses API routing and does not support this endpoint."
+            )
         if route.is_openai_chat:
             forwarded = anthropic_messages_to_chat(body, route.model, route.max_output_tokens)
             return await self._post_openai_chat_as_anthropic(request, route, forwarded)
@@ -258,9 +382,15 @@ class ShimServer:
                 response_model_override=model,
                 upstream_model=cursor_upstream_model(model),
             )
+        configured = self.settings.by_slug_or_model(model)
+        if configured is not None and configured.is_responses:
+            route = self._route(body)
+            return await self._post_openai_responses(request, route, body)
         if self._needs_image_gen(body) or self._needs_image_followup(body):
             return await self._chatgpt_passthrough(request, body, response_model_override=model)
         route = self._route(body)
+        if route.is_responses:
+            return await self._post_openai_responses(request, route, body)
         if route.is_openai_chat:
             forwarded = responses_to_chat(body, route.model)
             return await self._post_openai_chat(request, route, forwarded, as_responses=True)
@@ -292,6 +422,8 @@ class ShimServer:
                 force_non_stream=True,
             )
         route = self._route(body)
+        if route.is_responses:
+            return await self._post_openai_responses_compact(request, route, body)
         compact_body = _compact_request_body(body, route.model)
         if route.is_openai_chat:
             forwarded = responses_to_chat(compact_body, route.model)
@@ -485,6 +617,8 @@ class ShimServer:
         if not access_token:
             raise web.HTTPUnauthorized(text="auth.json has no access_token")
         forwarded = _sanitize_chatgpt_passthrough_body(body)
+        self._strip_cross_provider_previous_response_id(forwarded, "chatgpt")
+        self._strip_foreign_opaque_items(forwarded, "chatgpt")
         forwarded["model"] = upstream_model or CHATGPT_MODEL_SLUG
         headers = {
             "Authorization": f"Bearer {access_token}",
@@ -502,10 +636,15 @@ class ShimServer:
                 return await _error_response(upstream)
             if not forwarded.get("stream"):
                 payload = await upstream.json(content_type=None)
+                if isinstance(payload, dict):
+                    if payload.get("id"):
+                        self._record_response_owner(payload["id"], "chatgpt")
+                    self._record_opaque_owners_from_output(payload.get("output"), "chatgpt")
                 _rewrite_response_model(payload, response_model_override)
                 return web.json_response(payload)
             response = _sse_response()
             await response.prepare(request)
+            aborted = False
             try:
                 if response_model_override:
                     async for line in _sse_lines(upstream):
@@ -517,20 +656,54 @@ class ShimServer:
                         except json.JSONDecodeError:
                             await _safe_write(response, f"data: {line}\n\n".encode())
                             continue
+                        response_id = _extract_response_id(payload)
+                        if response_id:
+                            self._record_response_owner(response_id, "chatgpt")
+                        self._record_opaque_owners_from_sse_payload(payload, "chatgpt")
                         _rewrite_response_model(payload, response_model_override)
                         await _write_sse(response, payload)
                 else:
+                    sse_buf = b""
                     async for chunk in upstream.content.iter_chunked(4096):
+                        sse_buf = self._record_response_ids_from_sse_chunk(sse_buf + chunk, "chatgpt")
                         await _safe_write(response, chunk)
             except ClientDisconnected:
-                pass
+                aborted = True
+                upstream.close()
+            except asyncio.CancelledError:
+                aborted = True
+                upstream.close()
+                raise
             finally:
-                upstream.release()
-            try:
-                await response.write_eof()
-            except Exception:
-                pass
+                if aborted:
+                    upstream.close()
+                else:
+                    upstream.release()
+            if not aborted:
+                try:
+                    await response.write_eof()
+                except Exception:
+                    pass
             return response
+
+    def _record_response_ids_from_sse_chunk(self, buffer: bytes, owner: str) -> bytes:
+        while b"\n" in buffer:
+            raw, buffer = buffer.split(b"\n", 1)
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if not data or data == "[DONE]":
+                continue
+            try:
+                payload = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            response_id = _extract_response_id(payload)
+            if response_id:
+                self._record_response_owner(response_id, owner)
+            self._record_opaque_owners_from_sse_payload(payload, owner)
+        return buffer
 
     async def _chatgpt_compact_passthrough(
         self,
@@ -549,6 +722,8 @@ class ShimServer:
         if not access_token:
             raise web.HTTPUnauthorized(text="auth.json has no access_token")
         forwarded = _sanitize_chatgpt_passthrough_body(body)
+        self._strip_cross_provider_previous_response_id(forwarded, "chatgpt")
+        self._strip_foreign_opaque_items(forwarded, "chatgpt")
         original_model = str(forwarded.get("model") or "")
         forwarded["model"] = upstream_model or CHATGPT_MODEL_SLUG
         forwarded.pop("stream", None)
@@ -567,6 +742,10 @@ class ShimServer:
             if upstream.status >= 400:
                 return await _error_response(upstream)
             payload = await upstream.json(content_type=None)
+        if isinstance(payload, dict):
+            if payload.get("id"):
+                self._record_response_owner(payload["id"], "chatgpt")
+            self._record_opaque_owners_from_output(payload.get("output"), "chatgpt")
         _rewrite_response_model(payload, original_model or None)
         return web.json_response(payload)
 
@@ -747,6 +926,336 @@ class ShimServer:
             raise web.HTTPUnauthorized(text=_missing_api_key_message(route))
         return route
 
+    def _prepare_external_responses_input(
+        self,
+        items: Any,
+        *,
+        owner: str,
+        for_summary: bool = False,
+        strip_trigger: bool = True,
+    ) -> Any:
+        if not isinstance(items, list):
+            return items
+        prepared: list[Any] = []
+        for item in items:
+            if not isinstance(item, dict):
+                prepared.append(item)
+                continue
+            item_type = item.get("type")
+            if not isinstance(item_type, str):
+                prepared.append(item)
+                continue
+            if item_type == "compaction_trigger":
+                if not strip_trigger:
+                    prepared.append(item)
+                continue
+            if item_type in {"compaction", "context_compaction"}:
+                decoded = decode_shim_compaction(item.get("encrypted_content"))
+                if decoded is not None:
+                    prepared.append(_summary_compaction_message(decoded["summary"]))
+                elif not for_summary and item.get("id") and self._compaction_owners.get(str(item["id"])) == owner:
+                    prepared.append(item)
+                continue
+            if item_type == "reasoning":
+                if for_summary:
+                    continue
+                item_id = item.get("id")
+                if item.get("encrypted_content") and self._reasoning_owners.get(str(item_id)) != owner:
+                    continue
+                prepared.append(item)
+                continue
+            if for_summary and item_type in {
+                "function_call",
+                "custom_tool_call",
+                "local_shell_call",
+                "computer_call",
+                "mcp_call",
+                "web_search_call",
+                "image_generation_call",
+            }:
+                prepared.append(_completed_tool_call_note(item))
+                continue
+            if for_summary and item_type in {
+                "function_call_output",
+                "custom_tool_call_output",
+                "local_shell_call_output",
+                "computer_call_output",
+            }:
+                prepared.append(_completed_tool_output_note(item))
+                continue
+            prepared.append(item)
+        return prepared
+
+    async def _summarize_native_responses(
+        self,
+        route: ShimModel,
+        body: dict[str, Any],
+        *,
+        owner: str,
+    ) -> tuple[str | None, dict[str, Any] | None, web.Response | None]:
+        url = _join_responses_url(route.base_url)
+        headers = _openai_headers(route)
+        headers.setdefault("Accept", "application/json")
+        prepared_input = self._prepare_external_responses_input(
+            _sanitize_chatgpt_passthrough_value(body.get("input") or []),
+            owner=owner,
+            for_summary=True,
+            strip_trigger=True,
+        )
+        if isinstance(prepared_input, str):
+            input_list: list[Any] = [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": prepared_input}]}
+            ]
+        elif isinstance(prepared_input, list):
+            input_list = list(prepared_input)
+        else:
+            input_list = []
+        input_list.append(
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": (
+                            "Summarize the conversation above into a concise handoff preserving user "
+                            "constraints, decisions made, pending work, recent turns, and completed "
+                            "tool results. Do not call or replay any tools."
+                        ),
+                    }
+                ],
+            }
+        )
+        summary_body: dict[str, Any] = {
+            "model": route.model,
+            "instructions": _default_compact_instructions()
+            + " Do not call or replay any tools; treat all listed tool calls as already completed.",
+            "input": input_list,
+            "stream": False,
+        }
+        max_tokens = body.get("max_output_tokens") or body.get("max_tokens") or route.max_output_tokens
+        if max_tokens is not None:
+            summary_body["max_output_tokens"] = max_tokens
+        _dump_debug_request(route.slug, url, summary_body)
+
+        max_attempts = 2
+        async with ClientSession(timeout=self.timeout) as session:
+            for _attempt in range(max_attempts):
+                async with session.post(url, json=summary_body, headers=headers, allow_redirects=False) as upstream:
+                    if 300 <= upstream.status < 400:
+                        raise web.HTTPBadGateway(text="Use the final Responses URL instead of a redirect.")
+                    if upstream.status >= 400:
+                        return None, None, await _error_response(upstream, slug=route.slug)
+                    try:
+                        payload = await upstream.json(content_type=None)
+                    except (aiohttp.ContentTypeError, json.JSONDecodeError, ValueError):
+                        continue
+                if not _valid_compact_output(payload, summary=True):
+                    continue
+                output = payload["output"]
+                summary = _compact_summary_from_output(output)
+                if summary:
+                    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else None
+                    return summary, usage, None
+        return (
+            None,
+            None,
+            web.json_response(
+                {
+                    "error": {
+                        "message": (
+                            "Compaction summary failed validation (empty, truncated, or tool call output); "
+                            "original context preserved."
+                        )
+                    }
+                },
+                status=502,
+            ),
+        )
+
+    async def _post_openai_responses(
+        self, request: web.Request, route: ShimModel, body: dict[str, Any]
+    ) -> web.StreamResponse:
+        owner = self._owner_for_route(route)
+        raw_input = body.get("input")
+        has_trigger = isinstance(raw_input, list) and any(
+            isinstance(item, dict) and item.get("type") == "compaction_trigger" for item in raw_input
+        )
+        if has_trigger and route.native_compaction is not True:
+            summary, usage, err_resp = await self._summarize_native_responses(route, body, owner=owner)
+            if err_resp is not None:
+                return err_resp
+            assert summary is not None
+            response_id = f"resp_shim_compact_{uuid.uuid4().hex}"
+            compaction_item = {
+                "id": f"cmp_{uuid.uuid4().hex[:24]}",
+                "type": "compaction",
+                "encrypted_content": encode_shim_compaction(summary, owner=owner),
+            }
+            self._record_response_owner(response_id, owner)
+            now = int(time.time())
+            completed_payload: dict[str, Any] = {
+                "id": response_id,
+                "object": "response",
+                "created_at": now,
+                "status": "completed",
+                "model": route.slug,
+                "output": [compaction_item],
+            }
+            if usage is not None:
+                completed_payload["usage"] = usage
+            if not body.get("stream"):
+                return web.json_response(completed_payload)
+            response = _sse_response()
+            await response.prepare(request)
+            try:
+                await _write_sse(
+                    response,
+                    {
+                        "type": "response.created",
+                        "response": {
+                            "id": response_id,
+                            "object": "response",
+                            "created_at": now,
+                            "status": "in_progress",
+                            "model": route.slug,
+                            "output": [],
+                        },
+                    },
+                )
+                await _write_sse(
+                    response,
+                    {"type": "response.output_item.added", "output_index": 0, "item": compaction_item},
+                )
+                await _write_sse(
+                    response,
+                    {"type": "response.output_item.done", "output_index": 0, "item": compaction_item},
+                )
+                await _write_sse(
+                    response,
+                    {"type": "response.completed", "response": completed_payload},
+                )
+                await _safe_write(response, b"data: [DONE]\n\n")
+            except ClientDisconnected:
+                return response
+            try:
+                await response.write_eof()
+            except Exception:
+                pass
+            return response
+
+        url = _join_responses_url(route.base_url)
+        forwarded = _sanitize_chatgpt_passthrough_body(body)
+        forwarded["model"] = route.model
+        forwarded["input"] = self._prepare_external_responses_input(
+            forwarded.get("input"),
+            owner=owner,
+            for_summary=False,
+            strip_trigger=not (has_trigger and route.native_compaction is True),
+        )
+        if route.max_output_tokens is not None and "max_output_tokens" not in forwarded:
+            forwarded["max_output_tokens"] = route.max_output_tokens
+        self._strip_cross_provider_previous_response_id(forwarded, owner)
+        headers = _openai_headers(route)
+        headers.setdefault(
+            "Accept",
+            "text/event-stream" if forwarded.get("stream") else "application/json",
+        )
+        _dump_debug_request(route.slug, url, forwarded)
+        async with ClientSession(timeout=self.timeout) as session:
+            upstream = await session.post(url, json=forwarded, headers=headers, allow_redirects=False)
+            if 300 <= upstream.status < 400:
+                raise web.HTTPBadGateway(text="Use the final Responses URL instead of a redirect.")
+            if upstream.status >= 400:
+                return await _error_response(upstream, slug=route.slug)
+            if forwarded.get("stream"):
+                return await self._stream_raw_sse(
+                    request,
+                    upstream,
+                    route.slug,
+                    mode="responses",
+                    source_model=route.model,
+                    on_response_id=lambda rid: self._record_response_owner(rid, owner),
+                    on_output_item=lambda item: self._record_opaque_owners_from_output([item], owner),
+                )
+            payload = await upstream.json(content_type=None)
+        if isinstance(payload, dict):
+            if payload.get("id"):
+                self._record_response_owner(payload["id"], owner)
+            self._record_opaque_owners_from_output(payload.get("output"), owner)
+        _rewrite_response_model(payload, route.slug, source_model=route.model)
+        return web.json_response(payload)
+
+    async def _post_openai_responses_compact(
+        self, request: web.Request, route: ShimModel, body: dict[str, Any]
+    ) -> web.StreamResponse:
+        owner = self._owner_for_route(route)
+        support_key = f"{route.base_url}:{route.model}"
+        try_native = route.native_compaction is True or (
+            route.native_compaction is None and self._native_compact_support.get(support_key) is not False
+        )
+        if try_native:
+            url = _join_responses_url(route.base_url, "/compact")
+            forwarded = _sanitize_chatgpt_passthrough_body(body)
+            forwarded["model"] = route.model
+            forwarded.pop("stream", None)
+            forwarded["input"] = self._prepare_external_responses_input(
+                forwarded.get("input"),
+                owner=owner,
+                for_summary=False,
+                strip_trigger=True,
+            )
+            self._strip_cross_provider_previous_response_id(forwarded, owner)
+            headers = _openai_headers(route)
+            headers.setdefault("Accept", "application/json")
+            _dump_debug_request(route.slug, url, forwarded)
+            async with ClientSession(timeout=self.timeout) as session:
+                async with session.post(url, json=forwarded, headers=headers, allow_redirects=False) as upstream:
+                    if 300 <= upstream.status < 400:
+                        raise web.HTTPBadGateway(text="Use the final Responses URL instead of a redirect.")
+                    if upstream.status < 400:
+                        try:
+                            payload = await upstream.json(content_type=None)
+                        except (aiohttp.ContentTypeError, json.JSONDecodeError, ValueError):
+                            payload = None
+                        if payload is None and route.native_compaction is True:
+                            return web.json_response(
+                                {"error": {"message": "Upstream native compaction endpoint returned invalid JSON."}},
+                                status=502,
+                            )
+                        if _valid_compact_output(payload, summary=False):
+                            self._native_compact_support[support_key] = True
+                            if payload.get("id"):
+                                self._record_response_owner(payload["id"], owner)
+                            self._record_opaque_owners_from_output(payload.get("output"), owner)
+                            _rewrite_response_model(payload, route.slug, source_model=route.model)
+                            return web.json_response(payload)
+                        if route.native_compaction is True or payload is not None:
+                            raise web.HTTPBadGateway(text="Invalid or unfinished native compaction result.")
+                    else:
+                        text = await upstream.text()
+                        previously_supported = self._native_compact_support.get(support_key) is True
+                        unsupported = not previously_supported and _is_compact_unsupported(upstream.status, text)
+                        if route.native_compaction is True or not unsupported:
+                            print(
+                                f"[err] upstream {route.slug} returned {upstream.status}: {text[:500]}",
+                                flush=True,
+                            )
+                            return web.Response(
+                                status=upstream.status,
+                                text=text,
+                                content_type=upstream.content_type or "text/plain",
+                            )
+                        self._native_compact_support[support_key] = False
+
+        summary, usage, err_resp = await self._summarize_native_responses(route, body, owner=owner)
+        if err_resp is not None:
+            return err_resp
+        assert summary is not None
+        compacted = _compact_response_payload(route.slug, summary, usage)
+        self._record_response_owner(compacted.get("id"), owner)
+        return web.json_response(compacted)
+
     async def _post_openai_chat(
         self, request: web.Request, route: ShimModel, body: dict[str, Any], as_responses: bool
     ) -> web.StreamResponse:
@@ -763,6 +1272,8 @@ class ShimServer:
         if as_responses:
             tool_types = _build_tool_types(body)
             payload = chat_completion_to_response(payload, route.slug, tool_types)
+            if isinstance(payload, dict) and payload.get("id"):
+                self._record_response_owner(payload["id"], self._owner_for_route(route))
             intercepted = _maybe_intercept_web_search(payload)
             return web.json_response(intercepted or payload)
         return web.json_response(payload)
@@ -797,6 +1308,8 @@ class ShimServer:
         if as_responses:
             tool_types = _build_tool_types(body)
             payload = anthropic_to_response(payload, route.slug, tool_types)
+            if isinstance(payload, dict) and payload.get("id"):
+                self._record_response_owner(payload["id"], self._owner_for_route(route))
             intercepted = _maybe_intercept_web_search(payload)
             return web.json_response(intercepted or payload)
         return web.json_response(anthropic_to_chat_response(payload, route.slug))
@@ -825,6 +1338,7 @@ class ShimServer:
         if as_responses:
             tool_types = _build_tool_types(body) if body else {}
             state = ResponsesStreamState(route.slug, tool_types)
+            self._record_response_owner(state.response_id, self._owner_for_route(route))
         try:
             if as_responses:
                 await state.start(response)
@@ -888,6 +1402,7 @@ class ShimServer:
         if as_responses:
             tool_types = _build_tool_types(body) if body else {}
             state = ResponsesStreamState(route.slug, tool_types)
+            self._record_response_owner(state.response_id, self._owner_for_route(route))
         try:
             if as_responses:
                 await state.start(response)
@@ -916,11 +1431,54 @@ class ShimServer:
             pass
         return response
 
-    async def _stream_raw_sse(self, request: web.Request, upstream, model_slug: str | None = None) -> web.StreamResponse:
+    async def _stream_raw_sse(
+        self,
+        request: web.Request,
+        upstream,
+        model_slug: str | None = None,
+        *,
+        mode: str = "anthropic",
+        source_model: str | None = None,
+        on_response_id=None,
+        on_output_item=None,
+    ) -> web.StreamResponse:
         response = _sse_response()
         await response.prepare(request)
+        aborted = False
         try:
             async for line in _sse_lines(upstream):
+                if mode == "responses":
+                    if line == "[DONE]":
+                        await _safe_write(response, b"data: [DONE]\n\n")
+                        break
+                    try:
+                        payload = json.loads(line)
+                    except json.JSONDecodeError:
+                        await _safe_write(response, f"data: {line}\n\n".encode())
+                        continue
+                    if isinstance(payload, dict):
+                        if on_response_id is not None:
+                            response_id = _extract_response_id(payload)
+                            if response_id:
+                                on_response_id(response_id)
+                        if on_output_item is not None:
+                            item = payload.get("item")
+                            if isinstance(item, dict):
+                                on_output_item(item)
+                            resp_obj = payload.get("response")
+                            if isinstance(resp_obj, dict) and isinstance(resp_obj.get("output"), list):
+                                for out_item in resp_obj["output"]:
+                                    if isinstance(out_item, dict):
+                                        on_output_item(out_item)
+                        _rewrite_response_model(
+                            payload,
+                            model_slug,
+                            source_model=source_model or CHATGPT_MODEL_SLUG,
+                        )
+                        await _write_sse(response, payload)
+                    else:
+                        await _safe_write(response, f"data: {line}\n\n".encode())
+                    continue
                 if model_slug and line.startswith("{"):
                     try:
                         event = json.loads(line)
@@ -934,13 +1492,22 @@ class ShimServer:
                         pass
                 await _safe_write(response, f"data: {line}\n\n".encode())
         except ClientDisconnected:
-            pass
+            aborted = True
+            upstream.close()
+        except asyncio.CancelledError:
+            aborted = True
+            upstream.close()
+            raise
         finally:
-            upstream.release()
-        try:
-            await response.write_eof()
-        except Exception:
-            pass
+            if aborted:
+                upstream.close()
+            else:
+                upstream.release()
+        if not aborted:
+            try:
+                await response.write_eof()
+            except Exception:
+                pass
         return response
 
 
@@ -961,8 +1528,16 @@ def _sanitize_chatgpt_passthrough_value(value: Any) -> Any:
                 output.append(sanitized)
         return output
     if isinstance(value, dict):
-        if value.get("type") == "reasoning" and _has_shim_encrypted_content(value):
+        item_type = value.get("type")
+        if item_type == "reasoning" and _has_shim_encrypted_content(value):
             return _DROP_ITEM
+        if isinstance(item_type, str) and item_type in {"compaction", "context_compaction"}:
+            encoded = value.get("encrypted_content")
+            decoded = decode_shim_compaction(encoded)
+            if decoded is None and isinstance(encoded, str) and encoded.startswith(SHIM_COMPACTION_CONTENT_PREFIX):
+                raise web.HTTPUnprocessableEntity(text="Unreadable local summary. Restore the original context.")
+            if decoded is not None:
+                return _summary_compaction_message(decoded["summary"])
         output = {}
         for key, item in value.items():
             if key == "encrypted_content" and isinstance(item, str) and item.startswith(SHIM_ENCRYPTED_CONTENT_PREFIX):
@@ -974,22 +1549,120 @@ def _sanitize_chatgpt_passthrough_value(value: Any) -> Any:
     return value
 
 
+def _summary_compaction_message(summary: str) -> dict[str, Any]:
+    return {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+            {
+                "type": "output_text",
+                "text": (
+                    "[Compacted conversation summary — earlier completed actions do not need to be replayed]\n"
+                    f"{summary}"
+                ),
+            }
+        ],
+    }
+
+
+def _completed_tool_call_note(item: dict[str, Any]) -> dict[str, Any]:
+    call_id = str(item.get("call_id") or item.get("id") or "")
+    name = str(item.get("name") or item.get("type") or "tool")
+    raw_args = item.get("arguments")
+    if raw_args is None:
+        raw_args = item.get("input") if item.get("input") is not None else item.get("action")
+    if raw_args is None:
+        raw_args = item.get("query")
+    args_text = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, default=str) if raw_args is not None else ""
+    if len(args_text) > 1200:
+        args_text = args_text[:1200] + "...[truncated]"
+    return {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+            {
+                "type": "output_text",
+                "text": f"[Completed tool call {name} (call_id={call_id}): {args_text}]",
+            }
+        ],
+    }
+
+
+def _completed_tool_output_note(item: dict[str, Any]) -> dict[str, Any]:
+    call_id = str(item.get("call_id") or item.get("id") or "")
+    raw_out = item.get("output")
+    if isinstance(raw_out, dict) and (raw_out.get("type") in {"computer_screenshot", "input_image"} or "image_url" in raw_out):
+        out_text = "[screenshot omitted]"
+    else:
+        out_text = raw_out if isinstance(raw_out, str) else json.dumps(raw_out, default=str) if raw_out is not None else ""
+    if len(out_text) > 2000:
+        out_text = out_text[:2000] + "...[truncated]"
+    return {
+        "type": "message",
+        "role": "user",
+        "content": [
+            {
+                "type": "input_text",
+                "text": f"[Completed tool result (call_id={call_id}): {out_text}]",
+            }
+        ],
+    }
+
+
+def _is_compact_unsupported(status: int, text: str) -> bool:
+    if status in {404, 405, 501}:
+        return True
+    if status == 400:
+        lower = text.lower()
+        if any(
+            marker in lower
+            for marker in ("unknown endpoint", "unsupported endpoint", "unrecognized request url")
+        ):
+            return True
+        if "compact" in lower and any(
+            marker in lower for marker in ("not supported", "unsupported", "not implemented")
+        ):
+            return True
+    return False
+
+
 def _has_shim_encrypted_content(value: dict[str, Any]) -> bool:
     encrypted_content = value.get("encrypted_content")
     return isinstance(encrypted_content, str) and encrypted_content.startswith(SHIM_ENCRYPTED_CONTENT_PREFIX)
 
 
-def _rewrite_response_model(payload: Any, model: str | None) -> None:
+def _extract_response_id(payload: Any) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    nested = payload.get("response")
+    if isinstance(nested, dict) and isinstance(nested.get("id"), str) and nested["id"]:
+        return nested["id"]
+    if payload.get("object") == "response" and isinstance(payload.get("id"), str) and payload["id"]:
+        return payload["id"]
+    return None
+
+
+def _rewrite_response_model(
+    payload: Any,
+    model: str | None,
+    *,
+    source_model: str = CHATGPT_MODEL_SLUG,
+) -> None:
     if not model:
         return
     if isinstance(payload, dict):
-        if payload.get("model") == CHATGPT_MODEL_SLUG:
+        current = payload.get("model")
+        if current == source_model or (
+            source_model != CHATGPT_MODEL_SLUG
+            and payload.get("object") == "response"
+            and "model" in payload
+        ):
             payload["model"] = model
         for value in payload.values():
-            _rewrite_response_model(value, model)
+            _rewrite_response_model(value, model, source_model=source_model)
     elif isinstance(payload, list):
         for item in payload:
-            _rewrite_response_model(item, model)
+            _rewrite_response_model(item, model, source_model=source_model)
 
 
 class AnthropicMessagesStreamState:
@@ -1939,6 +2612,16 @@ def _join_url(base_url: str, endpoint: str) -> str:
     return urljoin(base + "/", "v1" + endpoint)
 
 
+def _join_responses_url(base_url: str, suffix: str = "") -> str:
+    parts = urlsplit(base_url.strip())
+    path = parts.path.rstrip("/")
+    if not path.endswith("/responses"):
+        path = f"{path}/responses"
+    if suffix:
+        path = f"{path}{suffix}"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
+
+
 def _openai_headers(route: ShimModel) -> dict[str, str]:
     headers = {"Content-Type": "application/json", **route.extra_headers}
     if route.api_key:
@@ -2118,6 +2801,38 @@ async def _as_compact_response(response: web.StreamResponse, model: str) -> web.
     return web.json_response(compacted)
 
 
+def _valid_compact_output(payload: Any, *, summary: bool) -> bool:
+    """Never let an unsuccessful 2xx response replace the client's history."""
+    if not isinstance(payload, dict) or payload.get("status", "completed") != "completed":
+        return False
+    if payload.get("error") or payload.get("incomplete_details"):
+        return False
+    output = payload.get("output")
+    if not isinstance(output, list) or not output:
+        return False
+    for item in output:
+        if not isinstance(item, dict) or item.get("status", "completed") != "completed":
+            return False
+        if summary:
+            if item.get("type") not in {"reasoning", "message", "output_text"}:
+                return False
+            if item.get("type") == "message" and item.get("role", "assistant") != "assistant":
+                return False
+    if summary:
+        # The caller extracts the text and rejects empty or whitespace-only results.
+        return True
+    # A native compacted window may also contain copied user messages.
+    return any(
+        item.get("type") in {"compaction", "context_compaction"}
+        and isinstance(item.get("encrypted_content"), str)
+        and item["encrypted_content"].strip()
+        for item in output
+    ) or any(
+        item.get("role") == "assistant" and _compact_summary_from_output([item])
+        for item in output
+    )
+
+
 def _compact_summary_from_output(output: Any) -> str:
     parts: list[str] = []
     if isinstance(output, list):
@@ -2128,16 +2843,16 @@ def _compact_summary_from_output(output: Any) -> str:
                 content = item.get("content") or []
                 if isinstance(content, list):
                     for part in content:
-                        if isinstance(part, dict) and part.get("text"):
-                            parts.append(str(part["text"]))
-            elif item.get("type") == "output_text" and item.get("text"):
-                parts.append(str(item["text"]))
+                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                            parts.append(part["text"])
+            elif item.get("type") == "output_text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
     return "\n".join(part for part in parts if part).strip()
 
 
 def _compact_response_payload(model: str, summary: str, usage: Any = None) -> dict[str, Any]:
     now = int(time.time())
-    response_id = f"resp_compact_{now}"
+    response_id = f"resp_shim_compact_{uuid.uuid4().hex}"
     text = summary or "No prior conversation state was available to compact."
     payload = {
         "id": response_id,
@@ -2207,6 +2922,10 @@ async def _anthropic_error_response(upstream) -> web.Response:
 
 def _missing_api_key_message(route: ShimModel) -> str:
     env_name = route.raw.get("api_key_env") or route.raw.get("apiKeyEnv")
+    if not env_name:
+        raw_key = str(route.raw.get("api_key") or route.raw.get("apiKey") or "").strip()
+        if raw_key.startswith("${") and raw_key.endswith("}"):
+            env_name = raw_key[2:-1].strip()
     if env_name:
         return f"Model {route.slug} has no API key. Set {env_name} or add api_key/apiKey for this model."
     return f"Model {route.slug} has no API key. Add api_key/apiKey or api_key_env/apiKeyEnv for this model."

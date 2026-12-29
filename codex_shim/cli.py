@@ -196,6 +196,8 @@ def _load_models(settings_path: Path):
         ) from exc
     except json.JSONDecodeError as exc:
         raise SystemExit(f"Settings file is not valid JSON: {expanded}: {exc}") from exc
+    except ValueError as exc:
+        raise SystemExit(f"Invalid settings in {expanded}: {exc}") from exc
 
 
 def _active_router(models, settings_path: Path):

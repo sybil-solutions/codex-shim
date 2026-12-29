@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
@@ -12,13 +13,19 @@ from codex_shim.server import (
     ResponsesStreamState,
     ShimServer,
     _current_managed_model,
+    _join_responses_url,
     _picker_html,
     _rewrite_response_model,
     _sanitize_chatgpt_passthrough_body,
     _set_active_model,
 )
 from codex_shim.settings import FALLBACK_CHATGPT_PASSTHROUGH_SLUGS
-from codex_shim.translate import SHIM_ENCRYPTED_CONTENT_PREFIX
+from codex_shim.translate import (
+    SHIM_COMPACTION_CONTENT_PREFIX,
+    SHIM_ENCRYPTED_CONTENT_PREFIX,
+    decode_shim_compaction,
+    encode_shim_compaction,
+)
 
 
 @pytest.fixture
@@ -1338,3 +1345,1466 @@ async def test_switch_model_requires_slug(tmp_path, auth_missing):
         assert resp.status == 400
     finally:
         await shim_client.close()
+
+
+@pytest.mark.parametrize(
+    ("base_url", "suffix", "expected"),
+    [
+        ("https://api.openai.com/v1", "", "https://api.openai.com/v1/responses"),
+        ("https://api.example.invalid/oai", "", "https://api.example.invalid/oai/responses"),
+        ("https://api.example.invalid/oai/", "", "https://api.example.invalid/oai/responses"),
+        ("https://api.example.invalid/oai/responses", "", "https://api.example.invalid/oai/responses"),
+        ("https://api.example.invalid/oai/responses/", "/compact", "https://api.example.invalid/oai/responses/compact"),
+        (
+            "https://api.example.invalid/oai?api-version=2026-01",
+            "",
+            "https://api.example.invalid/oai/responses?api-version=2026-01",
+        ),
+    ],
+)
+def test_join_responses_url_appends_responses_once(base_url, suffix, expected):
+    assert _join_responses_url(base_url, suffix) == expected
+
+
+@pytest.fixture
+def isolated_cache(monkeypatch, tmp_path):
+    missing_cache = tmp_path / "missing-models-cache.json"
+    monkeypatch.setattr("codex_shim.settings.DEFAULT_CODEX_MODELS_CACHE", missing_cache)
+    return missing_cache
+
+
+async def test_native_responses_non_stream_headers_fields_and_model_rewrite(
+    monkeypatch, tmp_path, auth_present, isolated_cache
+):
+    seen = {}
+
+    async def upstream_responses(request: web.Request):
+        seen["path"] = request.path
+        seen["headers"] = {k.lower(): v for k, v in request.headers.items()}
+        seen["body"] = await request.json()
+        return web.json_response(
+            {
+                "id": "resp_ext_1",
+                "object": "response",
+                "model": "vendor/model-20261201",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "direct ok"}],
+                    }
+                ],
+            }
+        )
+
+    async def unexpected_chat(_request: web.Request):
+        seen["chat_called"] = True
+        return web.json_response({"error": "should not translate"}, status=500)
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses", upstream_responses)
+    upstream_app.router.add_post("/oai/chat/completions", unexpected_chat)
+
+    monkeypatch.setenv("ROUTE_SECRET_KEY", "route-key-123")
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-direct",
+                            "model": "vendor/model-v1",
+                            "display_name": "External Direct",
+                            "provider": "openai",
+                            "wire_api": "responses",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key_env": "ROUTE_SECRET_KEY",
+                        }
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            resp = await client.post(
+                "/v1/responses",
+                headers={
+                    "Authorization": "Bearer chatgpt-session-token",
+                    "chatgpt-account-id": "acct-leak",
+                    "session_id": "sess-leak",
+                    "OpenAI-Beta": "responses=2026-02-06",
+                    "originator": "codex_cli_rs",
+                    "Cookie": "secret=cookie",
+                },
+                json={
+                    "model": "ext-direct",
+                    "input": [{"type": "message", "role": "user", "content": "@image draw something"}],
+                    "tools": [{"type": "image_generation", "name": "image_generation"}],
+                    "reasoning": {"effort": "high", "summary": "auto"},
+                    "prompt_cache_key": "cache-1",
+                    "service_tier": "auto",
+                    "stream": False,
+                },
+            )
+            assert resp.status == 200
+            data = await resp.json()
+
+    assert "chat_called" not in seen
+    assert seen["path"] == "/oai/responses"
+    assert seen["headers"]["authorization"] == "Bearer route-key-123"
+    for forbidden in ("chatgpt-account-id", "session_id", "openai-beta", "originator", "cookie"):
+        assert forbidden not in seen["headers"]
+    assert seen["body"]["model"] == "vendor/model-v1"
+    assert seen["body"]["tools"] == [{"type": "image_generation", "name": "image_generation"}]
+    assert seen["body"]["reasoning"] == {"effort": "high", "summary": "auto"}
+    assert seen["body"]["prompt_cache_key"] == "cache-1"
+    assert seen["body"]["service_tier"] == "auto"
+    assert "messages" not in seen["body"]
+    assert data["model"] == "ext-direct"
+    assert data["output"][0]["content"][0]["text"] == "direct ok"
+
+
+async def test_native_responses_streaming_tool_deltas_and_completion(tmp_path, auth_missing, isolated_cache):
+    async def upstream_responses(request: web.Request):
+        body = await request.json()
+        assert body["stream"] is True
+        resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        events = [
+            {
+                "type": "response.created",
+                "response": {"id": "resp_stream_1", "object": "response", "model": "vendor/m", "status": "in_progress"},
+            },
+            {
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_1",
+                "output_index": 0,
+                "delta": "checking",
+            },
+            {
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {"id": "fc_1", "type": "function_call", "call_id": "call_1", "name": "read_file", "arguments": ""},
+            },
+            {
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_1",
+                "output_index": 1,
+                "delta": '{"path":',
+            },
+            {
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_1",
+                "output_index": 1,
+                "delta": '"README.md"}',
+            },
+            {
+                "type": "response.function_call_arguments.done",
+                "item_id": "fc_1",
+                "output_index": 1,
+                "arguments": '{"path":"README.md"}',
+            },
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_stream_1",
+                    "object": "response",
+                    "model": "vendor/m",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "id": "fc_1",
+                            "type": "function_call",
+                            "call_id": "call_1",
+                            "name": "read_file",
+                            "arguments": '{"path":"README.md"}',
+                        }
+                    ],
+                },
+            },
+        ]
+        for ev in events:
+            await resp.write(f"data: {json.dumps(ev)}\n\n".encode())
+        await resp.write(b"data: [DONE]\n\n")
+        await resp.write_eof()
+        return resp
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses", upstream_responses)
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-stream",
+                            "model": "vendor/m",
+                            "provider": "openai-responses",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key": "sk-stream",
+                        }
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            resp = await client.post(
+                "/v1/responses",
+                json={"model": "ext-stream", "input": "read readme", "stream": True},
+            )
+            assert resp.status == 200
+            raw = await resp.text()
+
+    events = _sse_events(raw)
+    assert [ev["type"] for ev in events] == [
+        "response.created",
+        "response.reasoning_summary_text.delta",
+        "response.output_item.added",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.done",
+        "response.completed",
+    ]
+    assert events[0]["response"]["model"] == "ext-stream"
+    assert events[3]["delta"] + events[4]["delta"] == '{"path":"README.md"}'
+    assert events[-1]["response"]["model"] == "ext-stream"
+    assert "data: [DONE]" in raw
+
+
+async def test_native_responses_cancellation_closes_upstream_stream(tmp_path, auth_missing, isolated_cache):
+    upstream_started = asyncio.Event()
+    upstream_disconnected = asyncio.Event()
+
+    async def upstream_responses(request: web.Request):
+        resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        upstream_started.set()
+        try:
+            for _ in range(200):
+                await resp.write(b'data: {"type":"response.output_text.delta","delta":"x"}\n\n')
+                await asyncio.sleep(0.05)
+        except (ConnectionResetError, ConnectionError, asyncio.CancelledError):
+            upstream_disconnected.set()
+            raise
+        return resp
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses", upstream_responses)
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-cancel",
+                            "model": "vendor/m",
+                            "provider": "responses",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key": "sk-cancel",
+                        }
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            resp = await client.post(
+                "/v1/responses",
+                json={"model": "ext-cancel", "input": "stream forever", "stream": True},
+            )
+            assert resp.status == 200
+            await asyncio.wait_for(upstream_started.wait(), timeout=2.0)
+            first_chunk = await asyncio.wait_for(resp.content.readany(), timeout=2.0)
+            assert b"response.output_text.delta" in first_chunk
+            resp.close()
+            await asyncio.wait_for(upstream_disconnected.wait(), timeout=3.0)
+
+
+async def test_native_responses_402_survives_without_retrying_other_provider(
+    monkeypatch, tmp_path, auth_present, isolated_cache
+):
+    calls = {"responses": 0, "chat": 0, "chatgpt": 0}
+
+    async def upstream_responses(_request: web.Request):
+        calls["responses"] += 1
+        return web.json_response({"error": {"message": "insufficient credit"}}, status=402)
+
+    async def upstream_chat(_request: web.Request):
+        calls["chat"] += 1
+        return web.json_response({"error": "should not be called"}, status=500)
+
+    async def unexpected_chatgpt(self, *_args, **_kwargs):
+        calls["chatgpt"] += 1
+        return web.json_response({"error": "should not fall back"}, status=500)
+
+    monkeypatch.setattr(ShimServer, "_chatgpt_passthrough", unexpected_chatgpt)
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses", upstream_responses)
+    upstream_app.router.add_post("/oai/chat/completions", upstream_chat)
+
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-402",
+                            "model": "vendor/m",
+                            "provider": "openai",
+                            "wire_api": "responses",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key": "sk-402",
+                        }
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            resp = await client.post(
+                "/v1/responses",
+                json={"model": "ext-402", "input": "hello", "stream": False},
+            )
+            assert resp.status == 402
+            data = await resp.json()
+            assert data == {"error": {"message": "insufficient credit"}}
+
+    assert calls == {"responses": 1, "chat": 0, "chatgpt": 0}
+
+
+async def test_native_responses_missing_credentials_fails_closed(
+    monkeypatch, tmp_path, auth_present, isolated_cache
+):
+    chatgpt_called = False
+
+    async def unexpected_chatgpt(self, *_args, **_kwargs):
+        nonlocal chatgpt_called
+        chatgpt_called = True
+        return web.json_response({"error": "must not call"}, status=500)
+
+    cursor_key_file = tmp_path / "cursor-api-key"
+    cursor_key_file.write_text("cursor-file-secret")
+    monkeypatch.setattr("codex_shim.settings.DEFAULT_CURSOR_API_KEY_FILE", cursor_key_file)
+    monkeypatch.setenv("CURSOR_API_KEY", "cursor-env-secret")
+    monkeypatch.delenv("MISSING_NATIVE_KEY", raising=False)
+    monkeypatch.setattr(ShimServer, "_chatgpt_passthrough", unexpected_chatgpt)
+
+    settings = tmp_path / "models.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "ext-nokey",
+                        "model": "vendor/m",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "http://127.0.0.1:9/oai",
+                        "api_key": "${MISSING_NATIVE_KEY}",
+                    }
+                ]
+            }
+        )
+    )
+    shim = ShimServer(settings_path=settings)
+    async with TestClient(TestServer(shim.app())) as client:
+        resp = await client.post(
+            "/v1/responses",
+            json={
+                "model": "ext-nokey",
+                "input": [{"role": "user", "content": "@image draw"}],
+                "tools": [{"type": "image_generation", "name": "image_generation"}],
+            },
+        )
+        assert resp.status == 401
+        text = await resp.text()
+        assert "MISSING_NATIVE_KEY" in text
+        assert chatgpt_called is False
+
+
+async def test_chatgpt_routing_unchanged_with_native_responses_configured(
+    monkeypatch, tmp_path, auth_present, isolated_cache
+):
+    captured = {}
+
+    class FakeUpstream:
+        status = 200
+        content_type = "application/json"
+
+        async def json(self, content_type=None):
+            return {"id": "resp_gpt_1", "object": "response", "model": "gpt-5.5", "output": []}
+
+        def release(self):
+            pass
+
+    async def fake_post(self, url, json=None, headers=None):
+        captured["url"] = url
+        captured["body"] = json
+        captured["headers"] = headers
+        return FakeUpstream()
+
+    monkeypatch.setattr("codex_shim.server.ClientSession.post", fake_post)
+    settings = tmp_path / "models.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "ext-direct",
+                        "model": "vendor/m",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "http://127.0.0.1:9/oai",
+                        "api_key": "sk-ext",
+                    }
+                ]
+            }
+        )
+    )
+    shim = ShimServer(settings_path=settings)
+    async with TestClient(TestServer(shim.app())) as client:
+        resp = await client.post("/v1/responses", json={"model": "gpt-5.5", "input": "hi", "stream": False})
+        assert resp.status == 200
+
+    assert captured["url"] == "https://chatgpt.com/backend-api/codex/responses"
+    assert captured["body"]["model"] == "gpt-5.5"
+    assert captured["headers"]["Authorization"] == "Bearer stub"
+    assert captured["headers"]["chatgpt-account-id"] == "acct"
+
+
+async def test_native_responses_compact_forwards_and_surfaces_501(tmp_path, auth_missing, isolated_cache):
+    seen = {}
+
+    async def upstream_compact(request: web.Request):
+        seen["path"] = request.path
+        seen["headers"] = {k.lower(): v for k, v in request.headers.items()}
+        seen["body"] = await request.json()
+        return web.json_response({"error": {"message": "compact unsupported"}}, status=501)
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses/compact", upstream_compact)
+
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-compact",
+                            "model": "vendor/m",
+                            "provider": "generic-responses-api",
+                            "native_compaction": True,
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key": "sk-compact",
+                        }
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            resp = await client.post(
+                "/v1/responses/compact",
+                headers={"chatgpt-account-id": "acct-leak", "Authorization": "Bearer leak"},
+                json={"model": "ext-compact", "input": [{"role": "user", "content": "hi"}], "stream": True},
+            )
+            assert resp.status == 501
+            assert await resp.json() == {"error": {"message": "compact unsupported"}}
+
+    assert seen["path"] == "/oai/responses/compact"
+    assert seen["headers"]["authorization"] == "Bearer sk-compact"
+    assert "chatgpt-account-id" not in seen["headers"]
+    assert "stream" not in seen["body"]
+    assert seen["body"]["model"] == "vendor/m"
+
+
+async def test_native_responses_strips_only_cross_provider_previous_response_id(
+    monkeypatch, tmp_path, auth_present, isolated_cache
+):
+    seen_prev_ids = []
+    seen_chatgpt_prev_ids = []
+
+    async def upstream_responses(request: web.Request):
+        body = await request.json()
+        seen_prev_ids.append(body.get("previous_response_id"))
+        return web.json_response(
+            {
+                "id": f"resp_ext_{len(seen_prev_ids)}",
+                "object": "response",
+                "model": "vendor/m",
+                "status": "completed",
+                "output": [],
+            }
+        )
+
+    class FakeChatGPTUpstream:
+        status = 200
+        content_type = "application/json"
+
+        async def json(self, content_type=None):
+            return {"id": "resp_chatgpt_1", "object": "response", "model": "gpt-5.5", "output": []}
+
+        def release(self):
+            pass
+
+    real_post = server_module.ClientSession.post
+
+    async def routing_post(self, url, json=None, headers=None, **kwargs):
+        if url.startswith("https://chatgpt.com/"):
+            seen_chatgpt_prev_ids.append((url, (json or {}).get("previous_response_id")))
+            return FakeChatGPTUpstream()
+        return await real_post(self, url, json=json, headers=headers, **kwargs)
+
+    monkeypatch.setattr("codex_shim.server.ClientSession.post", routing_post)
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses", upstream_responses)
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-chain",
+                            "model": "vendor/m",
+                            "provider": "openai",
+                            "wire_api": "responses",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key": "sk-chain",
+                        }
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            r0 = await client.post("/v1/responses", json={"model": "gpt-5.5", "input": "hi", "stream": False})
+            assert r0.status == 200
+            r1 = await client.post(
+                "/v1/responses",
+                json={"model": "ext-chain", "input": "hi", "previous_response_id": "resp_chatgpt_1"},
+            )
+            assert r1.status == 200
+            r2 = await client.post(
+                "/v1/responses",
+                json={"model": "ext-chain", "input": "next", "previous_response_id": "resp_ext_1"},
+            )
+            assert r2.status == 200
+            r3 = await client.post(
+                "/v1/responses",
+                json={"model": "ext-chain", "input": "unseen", "previous_response_id": "resp_unknown"},
+            )
+            assert r3.status == 200
+            r4 = await client.post(
+                "/v1/responses",
+                json={"model": "gpt-5.5", "input": "back", "previous_response_id": "resp_ext_1", "stream": False},
+            )
+            assert r4.status == 200
+            r5 = await client.post(
+                "/v1/responses",
+                json={"model": "gpt-5.5", "input": "same", "previous_response_id": "resp_chatgpt_1", "stream": False},
+            )
+            assert r5.status == 200
+            r6 = await client.post(
+                "/v1/responses/compact",
+                json={"model": "gpt-5.5", "input": [], "previous_response_id": "resp_ext_1"},
+            )
+            assert r6.status == 200
+
+    assert seen_prev_ids == [None, "resp_ext_1", "resp_unknown"]
+    assert seen_chatgpt_prev_ids == [
+        ("https://chatgpt.com/backend-api/codex/responses", None),
+        ("https://chatgpt.com/backend-api/codex/responses", None),
+        ("https://chatgpt.com/backend-api/codex/responses", "resp_chatgpt_1"),
+        ("https://chatgpt.com/backend-api/codex/responses/compact", None),
+    ]
+
+
+@pytest.mark.parametrize("endpoint", ["responses", "responses/compact"])
+async def test_native_routes_never_replay_requests_on_redirect(tmp_path, auth_missing, endpoint):
+    async def redirect(request):
+        raise web.HTTPTemporaryRedirect(location="/unexpected")
+
+    async def unexpected(request):
+        pytest.fail("the upstream URL changed without consent")
+
+    app = web.Application()
+    app.router.add_post("/v1/" + endpoint, redirect)
+    app.router.add_post("/unexpected", unexpected)
+    async with TestServer(app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(json.dumps({"models": [{
+            "model": "vendor/test", "provider": "responses", "api_key": "stub",
+            "base_url": str(upstream.make_url("/v1")),
+        }]}))
+        async with TestClient(TestServer(ShimServer(settings).app())) as client:
+            response = await client.post("/v1/" + endpoint, json={"model": "vendor/test", "input": "test"})
+            assert response.status == 502
+            assert "redirect" in await response.text()
+
+
+async def test_websocket_upgrade_get_responses_returns_426(tmp_path, auth_missing, isolated_cache):
+    settings = tmp_path / "models.json"
+    settings.write_text(json.dumps({"models": []}))
+    shim = ShimServer(settings_path=settings)
+    async with TestClient(TestServer(shim.app())) as client:
+        resp = await client.get("/v1/responses", headers={"Upgrade": "websocket", "Connection": "Upgrade"})
+        assert resp.status == 426
+        resp_plain = await client.get("/v1/responses")
+        assert resp_plain.status == 405
+
+
+async def test_native_responses_compact_falls_back_on_501_and_caches_unsupported(
+    tmp_path, auth_missing, isolated_cache
+):
+    calls = {"compact": 0, "responses": 0}
+    seen_summary_bodies = []
+
+    async def upstream_compact(_request: web.Request):
+        calls["compact"] += 1
+        return web.json_response({"error": {"message": "not implemented"}}, status=501)
+
+    async def upstream_responses(request: web.Request):
+        calls["responses"] += 1
+        body = await request.json()
+        seen_summary_bodies.append(body)
+        return web.json_response(
+            {
+                "id": f"resp_sum_{calls['responses']}",
+                "object": "response",
+                "model": "vendor/m",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Summary: keep constraint ALPHA."}],
+                    }
+                ],
+                "usage": {"input_tokens": 50, "output_tokens": 10, "total_tokens": 60},
+            }
+        )
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses/compact", upstream_compact)
+    upstream_app.router.add_post("/oai/responses", upstream_responses)
+
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-fallback",
+                            "model": "vendor/m",
+                            "provider": "openai",
+                            "wire_api": "responses",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key": "sk-fb",
+                        }
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            for _ in range(2):
+                resp = await client.post(
+                    "/v1/responses/compact",
+                    json={
+                        "model": "ext-fallback",
+                        "input": [{"type": "message", "role": "user", "content": "constraint ALPHA"}],
+                        "tools": [{"type": "function", "name": "shell"}],
+                    },
+                )
+                assert resp.status == 200
+                data = await resp.json()
+                assert data["model"] == "ext-fallback"
+                assert "ALPHA" in data["output"][0]["content"][0]["text"]
+
+    assert calls == {"compact": 1, "responses": 2}
+    for body in seen_summary_bodies:
+        assert "tools" not in body
+        assert body["stream"] is False
+
+
+async def test_native_responses_compact_402_surfaces_without_fallback(tmp_path, auth_missing, isolated_cache):
+    calls = {"compact": 0, "responses": 0}
+
+    async def upstream_compact(_request: web.Request):
+        calls["compact"] += 1
+        return web.json_response({"error": {"message": "insufficient credit"}}, status=402)
+
+    async def upstream_responses(_request: web.Request):
+        calls["responses"] += 1
+        return web.json_response({"error": "must not fall back"}, status=500)
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses/compact", upstream_compact)
+    upstream_app.router.add_post("/oai/responses", upstream_responses)
+
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-compact-402",
+                            "model": "vendor/m",
+                            "provider": "openai",
+                            "wire_api": "responses",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key": "sk-402",
+                        }
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            resp = await client.post(
+                "/v1/responses/compact",
+                json={"model": "ext-compact-402", "input": [{"type": "message", "role": "user", "content": "hi"}]},
+            )
+            assert resp.status == 402
+
+    assert calls == {"compact": 1, "responses": 0}
+
+
+async def test_inline_compaction_trigger_streaming_and_second_compaction(
+    tmp_path, auth_missing, isolated_cache
+):
+    seen_bodies = []
+    req_n = 0
+
+    async def upstream_responses(request: web.Request):
+        nonlocal req_n
+        req_n += 1
+        body = await request.json()
+        seen_bodies.append(body)
+        # Verify trigger never leaks to third-party upstream.
+        assert not any(
+            isinstance(i, dict) and i.get("type") == "compaction_trigger" for i in (body.get("input") or [])
+        )
+        if req_n == 1:
+            assert "tools" not in body
+            assert body["stream"] is False
+            text = "Summary v1: keep RULE_ONE; completed tool read_file."
+        elif req_n == 2:
+            return web.json_response(
+                {
+                    "id": "resp_turn_2",
+                    "object": "response",
+                    "model": "vendor/m",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "id": "msg_2",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "Continued ok"}],
+                        }
+                    ],
+                }
+            )
+        else:
+            assert "tools" not in body
+            text = "Summary v2: still keep RULE_ONE and NEW_DECISION."
+        return web.json_response(
+            {
+                "id": f"resp_sum_{req_n}",
+                "object": "response",
+                "model": "vendor/m",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": f"msg_s_{req_n}",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": text}],
+                    }
+                ],
+                "usage": {"input_tokens": 40, "output_tokens": 12, "total_tokens": 52},
+            }
+        )
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses", upstream_responses)
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-trig",
+                            "model": "vendor/m",
+                            "provider": "openai",
+                            "wire_api": "responses",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key": "sk-trig",
+                        }
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            # 1st compaction (streaming) with a completed tool call/result pair.
+            r1 = await client.post(
+                "/v1/responses",
+                json={
+                    "model": "ext-trig",
+                    "stream": True,
+                    "tools": [{"type": "function", "name": "read_file"}],
+                    "input": [
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "RULE_ONE"}]},
+                        {"type": "function_call", "call_id": "call_1", "name": "read_file", "arguments": '{"path":"a.py"}'},
+                        {"type": "function_call_output", "call_id": "call_1", "output": "ok contents"},
+                        {"type": "compaction", "id": "cmp_foreign", "encrypted_content": "foreign-opaque"},
+                        {"type": "compaction_trigger"},
+                    ],
+                },
+            )
+            assert r1.status == 200
+            events = _sse_events(await r1.text())
+            completed = [e for e in events if e.get("type") == "response.completed"][-1]["response"]
+            assert completed["model"] == "ext-trig"
+            assert len(completed["output"]) == 1
+            cmp1 = completed["output"][0]
+            assert cmp1["type"] == "compaction"
+            assert cmp1["encrypted_content"].startswith(SHIM_COMPACTION_CONTENT_PREFIX)
+            decoded1 = decode_shim_compaction(cmp1["encrypted_content"])
+            assert decoded1 and "RULE_ONE" in decoded1["summary"]
+
+        # A restarted shim has empty owner maps. Local summaries must be self-contained.
+        async with TestClient(TestServer(ShimServer(settings).app())) as client:
+            r2 = await client.post(
+                "/v1/responses",
+                json={
+                    "model": "ext-trig",
+                    "stream": False,
+                    "previous_response_id": completed["id"],
+                    "input": [
+                        cmp1,
+                        {"type": "reasoning", "id": "rs_other", "encrypted_content": "unknown-reasoning"},
+                        {"type": "compaction", "id": "cmp_other", "encrypted_content": "opaque-other"},
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "NEW_DECISION"}]},
+                    ],
+                },
+            )
+            assert r2.status == 200
+            turn2_input = seen_bodies[1]["input"]
+            assert "unknown-reasoning" not in json.dumps(turn2_input)
+            assert not any(i.get("type") == "compaction" for i in turn2_input)
+            assert "RULE_ONE" in json.dumps(turn2_input)
+            assert "previous_response_id" not in seen_bodies[1]
+
+            # 2nd compaction (non-streaming) decodes cmp1 into the summary prompt.
+            r3 = await client.post(
+                "/v1/responses",
+                json={
+                    "model": "ext-trig",
+                    "stream": False,
+                    "input": [
+                        cmp1,
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "NEW_DECISION"}]},
+                        {"type": "compaction_trigger"},
+                    ],
+                },
+            )
+            assert r3.status == 200
+            data3 = await r3.json()
+            assert len(data3["output"]) == 1
+            cmp2 = data3["output"][0]
+            assert cmp2["type"] == "compaction"
+            decoded2 = decode_shim_compaction(cmp2["encrypted_content"])
+            assert decoded2 and "RULE_ONE" in decoded2["summary"] and "NEW_DECISION" in decoded2["summary"]
+
+    # Confirm tool call/result pair was folded as completed notes in summary 1 (never replayed as tool call).
+    sum1_text = json.dumps(seen_bodies[0]["input"])
+    assert "Completed tool call read_file" in sum1_text
+    assert "Completed tool result" in sum1_text
+    assert "foreign-opaque" not in sum1_text
+    assert "RULE_ONE" in json.dumps(seen_bodies[2]["input"])
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        {"id": "r", "object": "response", "status": "completed", "output": []},
+        {"status": "failed", "output": [{"type": "output_text", "text": "partial"}]},
+        {"status": "completed", "output": [{"type": "output_text", "status": "incomplete", "text": "partial"}]},
+        {"output": [{"type": "output_text", "text": "partial"}, {"type": "mcp_call"}]},
+        {"output": [{"type": "message", "role": "user", "content": [{"text": "copied input"}]}]},
+        {
+            "id": "r",
+            "object": "response",
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [
+                {"id": "m", "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "cut"}]}
+            ],
+        },
+        {
+            "id": "r",
+            "object": "response",
+            "status": "completed",
+            "output": [{"id": "fc", "type": "function_call", "call_id": "c1", "name": "shell", "arguments": "{}"}],
+        },
+    ],
+)
+async def test_inline_compaction_trigger_rejects_bad_summary_with_bounded_retry(
+    tmp_path, auth_missing, isolated_cache, bad_payload
+):
+    attempts = 0
+
+    async def upstream_responses(_request: web.Request):
+        nonlocal attempts
+        attempts += 1
+        return web.json_response(bad_payload)
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses", upstream_responses)
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-bad-sum",
+                            "model": "vendor/m",
+                            "provider": "openai",
+                            "wire_api": "responses",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key": "sk-bad",
+                        }
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            resp = await client.post(
+                "/v1/responses",
+                json={
+                    "model": "ext-bad-sum",
+                    "stream": False,
+                    "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}],
+                },
+            )
+            assert resp.status == 502
+
+    assert attempts == 2
+
+
+async def test_inline_compaction_trigger_402_fails_without_retry(tmp_path, auth_missing, isolated_cache):
+    attempts = 0
+
+    async def upstream_responses(_request: web.Request):
+        nonlocal attempts
+        attempts += 1
+        return web.json_response({"error": {"message": "out of credit"}}, status=402)
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses", upstream_responses)
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-trig-402",
+                            "model": "vendor/m",
+                            "provider": "openai",
+                            "wire_api": "responses",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key": "sk-402",
+                        }
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            resp = await client.post(
+                "/v1/responses",
+                json={
+                    "model": "ext-trig-402",
+                    "stream": True,
+                    "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}],
+                },
+            )
+            assert resp.status == 402
+
+    assert attempts == 1
+
+
+def test_sanitize_chatgpt_expands_shim_compaction_and_keeps_openai_items():
+    shim_item = {
+        "id": "cmp_shim",
+        "type": "compaction",
+        "encrypted_content": encode_shim_compaction("KEEP_FACT_123", owner="responses:x"),
+    }
+    openai_item = {"id": "cmp_oai", "type": "compaction", "encrypted_content": "openai-opaque-blob"}
+    tool_with_type_prop = {
+        "type": "function",
+        "parameters": {"type": "object", "properties": {"type": {"type": "string"}}},
+    }
+    body = {
+        "model": "gpt-5.5",
+        "tools": [tool_with_type_prop],
+        "input": [shim_item, openai_item, {"type": "compaction_trigger"}],
+    }
+    sanitized = _sanitize_chatgpt_passthrough_body(body)
+    assert sanitized["tools"] == [tool_with_type_prop]
+    assert sanitized["input"][0]["type"] == "message"
+    assert "KEEP_FACT_123" in sanitized["input"][0]["content"][0]["text"]
+    assert sanitized["input"][1] == openai_item
+    assert sanitized["input"][2] == {"type": "compaction_trigger"}
+
+
+async def test_inline_compaction_cancellation_aborts_upstream_summary(tmp_path, auth_missing, isolated_cache):
+    upstream_started = asyncio.Event()
+    upstream_cancelled = asyncio.Event()
+
+    async def upstream_responses(_request: web.Request):
+        upstream_started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            upstream_cancelled.set()
+            raise
+        return web.json_response({"output": []})
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses", upstream_responses)
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-cmp-cancel",
+                            "model": "vendor/m",
+                            "provider": "openai",
+                            "wire_api": "responses",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key": "sk-cancel",
+                        }
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            task = asyncio.create_task(
+                client.post(
+                    "/v1/responses",
+                    json={
+                        "model": "ext-cmp-cancel",
+                        "stream": True,
+                        "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}],
+                    },
+                )
+            )
+            await asyncio.wait_for(upstream_started.wait(), timeout=2.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await asyncio.wait_for(upstream_cancelled.wait(), timeout=2.0)
+
+
+async def test_summarize_native_responses_always_appends_summary_prompt_and_folds_tool_items(
+    tmp_path, auth_missing, isolated_cache
+):
+    seen_inputs = []
+
+    async def upstream_responses(request: web.Request):
+        body = await request.json()
+        seen_inputs.append(body["input"])
+        return web.json_response(
+            {
+                "id": f"resp_sum_fold_{len(seen_inputs)}",
+                "object": "response",
+                "model": "vendor/m",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Compacted ok."}],
+                    }
+                ],
+            }
+        )
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses", upstream_responses)
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-fold",
+                            "model": "vendor/m",
+                            "provider": "openai",
+                            "wire_api": "responses",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key": "sk-fold",
+                        }
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            r_user = await client.post(
+                "/v1/responses",
+                json={
+                    "model": "ext-fold",
+                    "stream": False,
+                    "input": [
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "last user question"}]},
+                        {"type": "compaction_trigger"},
+                    ],
+                },
+            )
+            assert r_user.status == 200
+
+            r_tools = await client.post(
+                "/v1/responses",
+                json={
+                    "model": "ext-fold",
+                    "stream": False,
+                    "input": [
+                        {"type": "local_shell_call", "call_id": "sh_1", "action": {"command": ["echo", "hi"]}},
+                        {"type": "local_shell_call_output", "call_id": "sh_1", "output": "hi"},
+                        {"type": "computer_call", "call_id": "cc_1", "action": {"type": "screenshot"}},
+                        {
+                            "type": "computer_call_output",
+                            "call_id": "cc_1",
+                            "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,HUGE"},
+                        },
+                        {"type": "web_search_call", "id": "ws_1", "query": "python asyncio"},
+                        {"type": "compaction_trigger"},
+                    ],
+                },
+            )
+            assert r_tools.status == 200
+
+    assert len(seen_inputs) == 2
+    for inp in seen_inputs:
+        last = inp[-1]
+        assert last["type"] == "message"
+        assert last["role"] == "user"
+        assert "Summarize the conversation above" in last["content"][0]["text"]
+
+    tool_input = seen_inputs[1]
+    assert all(
+        item.get("type") == "message"
+        for item in tool_input
+    )
+    rendered = json.dumps(tool_input)
+    assert "local_shell_call" in rendered
+    assert "echo" in rendered
+    assert "computer_call" in rendered
+    assert "[screenshot omitted]" in rendered
+    assert "data:image/png;base64,HUGE" not in rendered
+    assert "python asyncio" in rendered
+
+
+async def test_cross_provider_opaque_items_isolated_across_chatgpt_external_and_chat(
+    monkeypatch, tmp_path, auth_present, isolated_cache
+):
+    ext_responses_inputs = []
+    ext_chat_messages = []
+    chatgpt_inputs = []
+
+    async def upstream_responses(request: web.Request):
+        body = await request.json()
+        ext_responses_inputs.append(body.get("input"))
+        return web.json_response(
+            {
+                "id": f"resp_ext_op_{len(ext_responses_inputs)}",
+                "object": "response",
+                "model": "vendor/m",
+                "status": "completed",
+                "output": [
+                    {"id": "rs_ext_1", "type": "reasoning", "encrypted_content": "ext-opaque-rs"},
+                    {"id": "cmp_ext_1", "type": "compaction", "encrypted_content": "ext-opaque-cmp"},
+                ],
+            }
+        )
+
+    async def upstream_chat(request: web.Request):
+        body = await request.json()
+        ext_chat_messages.append(body.get("messages"))
+        return web.json_response(
+            {
+                "id": "chatcmpl_1",
+                "choices": [{"message": {"role": "assistant", "content": "chat ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
+        )
+
+    class FakeChatGPTUpstream:
+        status = 200
+        content_type = "application/json"
+
+        async def json(self, content_type=None):
+            return {
+                "id": "resp_gpt_op_1",
+                "object": "response",
+                "model": "gpt-5.5",
+                "output": [
+                    {"id": "rs_gpt_1", "type": "reasoning", "encrypted_content": "gpt-opaque-rs"},
+                ],
+            }
+
+        def release(self):
+            pass
+
+    real_post = server_module.ClientSession.post
+
+    async def routing_post(self, url, json=None, headers=None, **kwargs):
+        if url.startswith("https://chatgpt.com/"):
+            chatgpt_inputs.append((json or {}).get("input"))
+            return FakeChatGPTUpstream()
+        return await real_post(self, url, json=json, headers=headers, **kwargs)
+
+    monkeypatch.setattr("codex_shim.server.ClientSession.post", routing_post)
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses", upstream_responses)
+    upstream_app.router.add_post("/chat/v1/chat/completions", upstream_chat)
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-op",
+                            "model": "vendor/m",
+                            "provider": "openai",
+                            "wire_api": "responses",
+                            "native_compaction": True,
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key": "sk-op",
+                        },
+                        {
+                            "slug": "ext-chat",
+                            "model": "vendor/chat",
+                            "provider": "openai",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/chat/v1",
+                            "api_key": "sk-chat",
+                        },
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            r0 = await client.post("/v1/responses", json={"model": "gpt-5.5", "input": [], "stream": False})
+            assert r0.status == 200
+
+            r1 = await client.post(
+                "/v1/responses",
+                json={
+                    "model": "ext-op",
+                    "stream": False,
+                    "input": [
+                        {"id": "rs_gpt_1", "type": "reasoning", "encrypted_content": "gpt-opaque-rs"},
+                        {"id": "rs_ext_1", "type": "reasoning", "encrypted_content": "ext-opaque-rs"},
+                        {"type": "message", "role": "user", "content": "hi"},
+                    ],
+                },
+            )
+            assert r1.status == 200
+
+            # Same-route reasoning item rs_ext_1 must be preserved on follow-up to ext-op.
+            r2 = await client.post(
+                "/v1/responses",
+                json={
+                    "model": "ext-op",
+                    "stream": False,
+                    "input": [
+                        {"id": "rs_ext_1", "type": "reasoning", "encrypted_content": "ext-opaque-rs"},
+                        {"type": "message", "role": "user", "content": "next"},
+                    ],
+                },
+            )
+            assert r2.status == 200
+
+            # Switch back to gpt-5.5: external native compaction & reasoning must be stripped.
+            r3 = await client.post(
+                "/v1/responses",
+                json={
+                    "model": "gpt-5.5",
+                    "stream": False,
+                    "input": [
+                        {"id": "cmp_ext_1", "type": "compaction", "encrypted_content": "ext-opaque-cmp"},
+                        {"id": "rs_ext_1", "type": "reasoning", "encrypted_content": "ext-opaque-rs"},
+                        {"id": "rs_gpt_1", "type": "reasoning", "encrypted_content": "gpt-opaque-rs"},
+                        {"type": "message", "role": "user", "content": "back"},
+                    ],
+                },
+            )
+            assert r3.status == 200
+
+            # Switch to BYOK Chat Completions: shim compaction expands, foreign opaque compaction drops.
+            r4 = await client.post(
+                "/v1/responses",
+                json={
+                    "model": "ext-chat",
+                    "stream": False,
+                    "input": [
+                        {
+                            "id": "cmp_shim_1",
+                            "type": "compaction",
+                            "encrypted_content": encode_shim_compaction("CHAT_KEEP_789", owner="responses:x"),
+                        },
+                        {"id": "cmp_ext_1", "type": "compaction", "encrypted_content": "ext-opaque-cmp"},
+                        {"type": "message", "role": "user", "content": "continue"},
+                    ],
+                },
+            )
+            assert r4.status == 200
+
+    # The first request predates the external response that establishes ownership.
+    assert [i.get("id") for i in ext_responses_inputs[0]] == [None]
+    assert [i.get("id") for i in ext_responses_inputs[1]] == ["rs_ext_1", None]
+    assert [i.get("id") for i in chatgpt_inputs[1]] == ["rs_gpt_1", None]
+    chat_dump = json.dumps(ext_chat_messages[0])
+    assert "CHAT_KEEP_789" in chat_dump
+    assert "ext-opaque-cmp" not in chat_dump
+
+
+async def test_native_responses_compact_narrow_400_and_invalid_json_handling(
+    tmp_path, auth_missing, isolated_cache
+):
+    compact_calls = 0
+    summary_calls = 0
+    mode = {"compact": "model_not_found"}
+
+    async def upstream_compact(_request: web.Request):
+        nonlocal compact_calls
+        compact_calls += 1
+        if mode["compact"] == "model_not_found":
+            return web.json_response({"error": {"message": "Model not found"}}, status=400)
+        if mode["compact"] == "failed":
+            return web.json_response({"status": "failed", "output": [{"type": "output_text", "text": "partial"}]})
+        if mode["compact"] == "ok_native":
+            return web.json_response(
+                {
+                    "id": "resp_nat_cmp",
+                    "object": "response",
+                    "model": "vendor/m",
+                    "output": [{"id": "cmp_nat", "type": "compaction", "encrypted_content": "opaque"}],
+                }
+            )
+        if mode["compact"] == "unsupported_400":
+            return web.json_response(
+                {"error": {"message": "Compaction is not supported for this model"}}, status=400
+            )
+        if mode["compact"] == "html_200":
+            return web.Response(status=200, text="<html>proxy</html>", content_type="text/html")
+        return web.json_response({"error": {"message": "not found"}}, status=404)
+
+    async def upstream_responses(_request: web.Request):
+        nonlocal summary_calls
+        summary_calls += 1
+        return web.json_response(
+            {
+                "id": f"resp_sum_fb_{summary_calls}",
+                "object": "response",
+                "model": "vendor/m",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Fallback summary ok."}],
+                    }
+                ],
+            }
+        )
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses/compact", upstream_compact)
+    upstream_app.router.add_post("/oai/responses", upstream_responses)
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-narrow",
+                            "model": "vendor/m",
+                            "provider": "openai",
+                            "wire_api": "responses",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key": "sk-narrow",
+                        }
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            # Generic 400 "Model not found" must NOT fall back or cache unsupported.
+            r1 = await client.post("/v1/responses/compact", json={"model": "ext-narrow", "input": []})
+            assert r1.status == 400
+            assert summary_calls == 0
+
+            # Subsequent 200 HTML (non-JSON) falls back to summary without caching False.
+            mode["compact"] = "html_200"
+            r2 = await client.post("/v1/responses/compact", json={"model": "ext-narrow", "input": []})
+            assert r2.status == 200
+            assert summary_calls == 1
+
+            mode["compact"] = "failed"
+            failed = await client.post("/v1/responses/compact", json={"model": "ext-narrow", "input": []})
+            assert failed.status == 502
+            assert summary_calls == 1
+
+            # Native compact can still succeed afterwards (was not poisoned).
+            mode["compact"] = "ok_native"
+            r3 = await client.post("/v1/responses/compact", json={"model": "ext-narrow", "input": []})
+            assert r3.status == 200
+            assert (await r3.json())["id"] == "resp_nat_cmp"
+
+            # Once marked True, even an unsupported-looking 400 must NOT flip to fallback.
+            mode["compact"] = "unsupported_400"
+            r4 = await client.post("/v1/responses/compact", json={"model": "ext-narrow", "input": []})
+            assert r4.status == 400
+            assert summary_calls == 1
+
+    assert compact_calls == 5
+
+
+def test_corrupt_local_summary_cannot_silently_disappear():
+    entry = {"type": "compaction", "encrypted_content": SHIM_COMPACTION_CONTENT_PREFIX + "broken"}
+    with pytest.raises(web.HTTPUnprocessableEntity):
+        _sanitize_chatgpt_passthrough_body({"input": [entry]})
