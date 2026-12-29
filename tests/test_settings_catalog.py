@@ -10,7 +10,12 @@ import pytest
 from codex_shim import cli
 from codex_shim.catalog import catalog_entry, write_catalog
 from codex_shim.opencode_go import opencode_go_model_row, write_opencode_go_models
-from codex_shim.settings import ModelSettings, chatgpt_passthrough_available, FALLBACK_CHATGPT_PASSTHROUGH_SLUGS
+from codex_shim.settings import (
+    FALLBACK_CHATGPT_PASSTHROUGH_SLUGS,
+    ModelSettings,
+    VALID_REASONING_EFFORTS,
+    chatgpt_passthrough_available,
+)
 
 
 @pytest.fixture
@@ -812,4 +817,165 @@ def test_saved_dotted_route_and_utf8_bom(tmp_path):
     settings = ModelSettings(path)
     assert settings.by_slug_or_model("vendor-v4.1").display_name == "Version 4.1"
     assert catalog_entry(settings.load()[0])["slug"] == "vendor-v4.1"
+
+
+def test_reasoning_effort_snake_and_camel_case_and_catalog_metadata(tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "resp-snake",
+                        "model": "vendor/m1",
+                        "display_name": "Low Label Model",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "reasoning_effort": "max",
+                    },
+                    {
+                        "slug": "resp-camel",
+                        "model": "vendor/m2",
+                        "display_name": "Camel Override",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "reasoningEffort": " XHIGH ",
+                    },
+                    {
+                        "slug": "resp-none",
+                        "model": "vendor/m3",
+                        "display_name": "High Display",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "reasoning_effort": None,
+                    },
+                    {
+                        "slug": "resp-omitted",
+                        "model": "vendor/m4",
+                        "display_name": "Low Display",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                    },
+                ]
+            }
+        )
+    )
+    models = {m.slug: m for m in ModelSettings(settings).load()}
+
+    assert models["resp-snake"].reasoning_effort == "max"
+    snake_entry = catalog_entry(models["resp-snake"])
+    assert snake_entry["default_reasoning_level"] == "max"
+    assert [lvl["effort"] for lvl in snake_entry["supported_reasoning_levels"]] == ["max"]
+    assert snake_entry["supported_reasoning_levels"][0]["description"]
+
+    assert models["resp-camel"].reasoning_effort == "xhigh"
+    camel_entry = catalog_entry(models["resp-camel"])
+    assert camel_entry["default_reasoning_level"] == "xhigh"
+    assert [lvl["effort"] for lvl in camel_entry["supported_reasoning_levels"]] == ["xhigh"]
+
+    assert models["resp-none"].reasoning_effort is None
+    none_entry = catalog_entry(models["resp-none"])
+    assert none_entry["default_reasoning_level"] == "high"
+    assert [lvl["effort"] for lvl in none_entry["supported_reasoning_levels"]] == [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]
+
+    assert models["resp-omitted"].reasoning_effort is None
+    omitted_entry = catalog_entry(models["resp-omitted"])
+    assert omitted_entry["default_reasoning_level"] == "low"
+    assert [lvl["effort"] for lvl in omitted_entry["supported_reasoning_levels"]] == [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]
+
+
+def test_reasoning_effort_all_valid_levels_map_in_catalog(tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": f"effort-{level}",
+                        "model": f"vendor/{level}",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "reasoning_effort": level,
+                    }
+                    for level in VALID_REASONING_EFFORTS
+                ]
+            }
+        )
+    )
+    models = ModelSettings(settings).load()
+    assert [m.reasoning_effort for m in models] == list(VALID_REASONING_EFFORTS)
+    for model in models:
+        entry = catalog_entry(model)
+        assert entry["default_reasoning_level"] == model.reasoning_effort
+        assert len(entry["supported_reasoning_levels"]) == 1
+        assert entry["supported_reasoning_levels"][0]["effort"] == model.reasoning_effort
+        assert entry["supported_reasoning_levels"][0]["description"]
+
+
+@pytest.mark.parametrize("bad_value", ["extreme", "", 123, True])
+def test_invalid_reasoning_effort_raises_value_error_and_cli_exits(tmp_path, bad_value):
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "model": "bad-effort-model",
+                        "provider": "openai",
+                        "wire_api": "responses",
+                        "base_url": "https://api.example.invalid/oai",
+                        "reasoning_effort": bad_value,
+                    }
+                ]
+            }
+        )
+    )
+    with pytest.raises(ValueError) as exc_info:
+        ModelSettings(settings).load()
+    message = str(exc_info.value)
+    assert "reasoning_effort" in message
+    assert "bad-effort-model" in message
+    assert "max" in message
+
+    with pytest.raises(SystemExit) as sys_exc:
+        cli._load_models(settings)
+    assert "reasoning_effort" in str(sys_exc.value)
+    assert "bad-effort-model" in str(sys_exc.value)
+
+
+def test_reasoning_effort_rejected_for_anthropic_provider(tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "model": "claude-sonnet",
+                        "provider": "anthropic",
+                        "base_url": "https://api.example.invalid/v1",
+                        "reasoning_effort": "max",
+                    }
+                ]
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="anthropic.*reasoning_effort"):
+        ModelSettings(settings).load()
+    with pytest.raises(SystemExit, match="anthropic.*reasoning_effort"):
+        cli._load_models(settings)
 

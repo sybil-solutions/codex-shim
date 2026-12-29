@@ -19,6 +19,7 @@ CHATGPT_MODEL_SLUG = "gpt-5.5"
 OPENAI_CHAT_PROVIDERS = frozenset({"openai", "generic-chat-completion-api"})
 RESPONSES_PROVIDERS = frozenset({"openai-responses", "responses", "generic-responses-api"})
 VALID_WIRE_APIS = frozenset({"", "responses", "chat", "chat_completions", "chat-completions", "messages"})
+VALID_REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 FALLBACK_CHATGPT_PASSTHROUGH_SLUGS = (
     "gpt-5.5",
     "gpt-5.4",
@@ -184,6 +185,7 @@ class ShimModel:
     no_image_support: bool = False
     wire_api: str = ""
     native_compaction: bool | None = None
+    reasoning_effort: str | None = None
     extra_headers: dict[str, str] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -277,6 +279,21 @@ class ModelSettings:
                     "Expected a boolean or null."
                 )
 
+            raw_effort = _field(row, "reasoning_effort", "reasoningEffort")
+            if raw_effort is None:
+                reasoning_effort = None
+            elif isinstance(raw_effort, str) and raw_effort.strip().lower() in VALID_REASONING_EFFORTS:
+                reasoning_effort = raw_effort.strip().lower()
+            else:
+                raise ValueError(
+                    f"Invalid reasoning_effort {raw_effort!r} for model {model!r}. "
+                    f"Expected one of: {', '.join(VALID_REASONING_EFFORTS)}."
+                )
+            if reasoning_effort is not None and provider == "anthropic":
+                raise ValueError(
+                    f"Model {model!r} cannot combine provider 'anthropic' with reasoning_effort {reasoning_effort!r}."
+                )
+
             extra_headers = {
                 str(k): str(v)
                 for k, v in (_field(row, "extra_headers", "extraHeaders", default={}) or {}).items()
@@ -308,6 +325,7 @@ class ModelSettings:
                     no_image_support=bool(_field(row, "no_image_support", "noImageSupport", default=False)),
                     wire_api=wire_api,
                     native_compaction=native_compaction,
+                    reasoning_effort=reasoning_effort,
                     extra_headers=extra_headers,
                     raw=row,
                 )

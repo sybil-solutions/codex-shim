@@ -2808,3 +2808,248 @@ def test_corrupt_local_summary_cannot_silently_disappear():
     entry = {"type": "compaction", "encrypted_content": SHIM_COMPACTION_CONTENT_PREFIX + "broken"}
     with pytest.raises(web.HTTPUnprocessableEntity):
         _sanitize_chatgpt_passthrough_body({"input": [entry]})
+
+
+def test_apply_responses_reasoning_effort_does_not_mutate_input():
+    original_reasoning = {"effort": "low", "summary": "auto"}
+    forwarded = {"model": "vendor/m", "reasoning": original_reasoning}
+
+    _apply_responses_reasoning_effort(forwarded, "max")
+
+    assert forwarded["reasoning"] == {"effort": "max", "summary": "auto"}
+    assert original_reasoning == {"effort": "low", "summary": "auto"}
+
+    untouched = {"model": "vendor/m", "reasoning": {"effort": "low"}}
+    _apply_responses_reasoning_effort(untouched, None)
+    assert untouched["reasoning"] == {"effort": "low"}
+
+    missing = {"model": "vendor/m"}
+    _apply_responses_reasoning_effort(missing, "high")
+    assert missing["reasoning"] == {"effort": "high"}
+
+
+async def test_native_responses_reasoning_effort_override_applies_and_preserves_summary(
+    tmp_path, auth_missing, isolated_cache
+):
+    seen_reasonings = []
+
+    async def upstream_responses(request: web.Request):
+        body = await request.json()
+        seen_reasonings.append(body.get("reasoning"))
+        return web.json_response(
+            {
+                "id": f"resp_eff_{len(seen_reasonings)}",
+                "object": "response",
+                "model": "vendor/m",
+                "status": "completed",
+                "output": [],
+            }
+        )
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses", upstream_responses)
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-max",
+                            "model": "vendor/m",
+                            "provider": "openai",
+                            "wire_api": "responses",
+                            "reasoning_effort": "max",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key": "sk-max",
+                        }
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            for incoming in (
+                {"effort": "low", "summary": "auto"},
+                {"effort": "medium", "summary": "auto"},
+                None,
+            ):
+                payload = {"model": "ext-max", "input": "hi", "stream": False}
+                if incoming is not None:
+                    payload["reasoning"] = incoming
+                resp = await client.post("/v1/responses", json=payload)
+                assert resp.status == 200
+
+    assert seen_reasonings == [
+        {"effort": "max", "summary": "auto"},
+        {"effort": "max", "summary": "auto"},
+        {"effort": "max"},
+    ]
+
+
+async def test_native_responses_unconfigured_and_chatgpt_passthrough_preserve_effort(
+    monkeypatch, tmp_path, auth_present, isolated_cache
+):
+    native_reasonings = []
+    chatgpt_reasonings = []
+
+    async def upstream_responses(request: web.Request):
+        body = await request.json()
+        native_reasonings.append(body.get("reasoning"))
+        return web.json_response(
+            {
+                "id": f"resp_nat_{len(native_reasonings)}",
+                "object": "response",
+                "model": "vendor/m",
+                "status": "completed",
+                "output": [],
+            }
+        )
+
+    class FakeChatGPTUpstream:
+        status = 200
+        content_type = "application/json"
+
+        async def json(self, content_type=None):
+            return {"id": "resp_gpt", "object": "response", "model": "gpt-5.5", "output": []}
+
+        def release(self):
+            pass
+
+    real_post = server_module.ClientSession.post
+
+    async def routing_post(self, url, json=None, headers=None, **kwargs):
+        if url.startswith("https://chatgpt.com/"):
+            chatgpt_reasonings.append((json or {}).get("reasoning"))
+            return FakeChatGPTUpstream()
+        return await real_post(self, url, json=json, headers=headers, **kwargs)
+
+    monkeypatch.setattr("codex_shim.server.ClientSession.post", routing_post)
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/oai/responses", upstream_responses)
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "ext-plain",
+                            "model": "vendor/m",
+                            "provider": "openai",
+                            "wire_api": "responses",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/oai",
+                            "api_key": "sk-plain",
+                        }
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            for model_slug in ("ext-plain", "gpt-5.5"):
+                for incoming in (
+                    {"effort": "low", "summary": "auto"},
+                    {"effort": "medium"},
+                    None,
+                ):
+                    payload = {"model": model_slug, "input": "hi", "stream": False}
+                    if incoming is not None:
+                        payload["reasoning"] = incoming
+                    resp = await client.post("/v1/responses", json=payload)
+                    assert resp.status == 200
+
+    expected = [
+        {"effort": "low", "summary": "auto"},
+        {"effort": "medium"},
+        None,
+    ]
+    assert native_reasonings == expected
+    assert chatgpt_reasonings == expected
+
+
+async def test_openai_chat_reasoning_effort_override(tmp_path, auth_missing, isolated_cache):
+    seen = []
+
+    async def upstream_chat(request: web.Request):
+        body = await request.json()
+        seen.append((body["model"], body.get("reasoning_effort")))
+        return web.json_response(
+            {
+                "id": "chatcmpl_eff",
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
+        )
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/v1/chat/completions", upstream_chat)
+    async with TestServer(upstream_app) as upstream:
+        settings = tmp_path / "models.json"
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "chat-max",
+                            "model": "vendor/chat-max",
+                            "provider": "openai",
+                            "reasoning_effort": "max",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/v1",
+                            "api_key": "sk-chat",
+                        },
+                        {
+                            "slug": "chat-plain",
+                            "model": "vendor/chat-plain",
+                            "provider": "openai",
+                            "base_url": f"http://127.0.0.1:{upstream.port}/v1",
+                            "api_key": "sk-chat",
+                        },
+                    ]
+                }
+            )
+        )
+        shim = ShimServer(settings_path=settings)
+        async with TestClient(TestServer(shim.app())) as client:
+            r1 = await client.post(
+                "/v1/responses",
+                json={"model": "chat-max", "input": "hi", "reasoning": {"effort": "low"}},
+            )
+            assert r1.status == 200
+            r2 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "chat-max",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "reasoning_effort": "low",
+                },
+            )
+            assert r2.status == 200
+            r3 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "chat-plain",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "reasoning_effort": "low",
+                },
+            )
+            assert r3.status == 200
+            r4 = await client.post(
+                "/v1/messages",
+                json={
+                    "model": "chat-max",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "output_config": {"effort": "low"},
+                },
+            )
+            assert r4.status == 200
+
+    assert seen == [
+        ("vendor/chat-max", "max"),
+        ("vendor/chat-max", "max"),
+        ("vendor/chat-plain", "low"),
+        ("vendor/chat-max", "max"),
+    ]
+
