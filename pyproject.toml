@@ -22,6 +22,7 @@ classifiers = [
 ]
 dependencies = [
   "aiohttp>=3.9",
+  "truststore>=0.10; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
