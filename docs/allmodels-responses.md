@@ -13,9 +13,16 @@ The runnable config lives at
 | `allmodels-kimi-k3-1-pro-abliterated` | `moonshotai/kimi-k3.1-pro-abliterated` | `max` |
 | `allmodels-deepseek-v4-1-flash-abliterated` | `deepseek/deepseek-v4.1-flash-abliterated` | `max` |
 
-> `codex-shim` normalizes dots to hyphens when generating local slugs (`k3.1` ->
-> `k3-1`, `v4.1` -> `v4-1`), while still sending the exact dotted upstream model
-> ID in outbound requests.
+The example keeps its existing hyphenated slugs. When migrating old threads,
+set each explicit `slug` to the exact identifier stored by the previous client.
+For example, `allmodels-deepseek-v4.1-flash-abliterated` retains its dot.
+Generated slugs still normalize punctuation. Set `api_key_env` to the name
+of your existing environment variable if it differs from the example.
+
+The example uses a 1,048,576-token context limit for both models. It requests
+8,192 output tokens by default on Kimi to avoid reserving an unnecessarily
+large completion. This is a local default, not a provider limit. Check your
+balance before resuming a long thread.
 
 ## Quick setup
 
@@ -92,9 +99,9 @@ another model's quota.
 ## Compaction and blocked threads
 
 AllModels routes use `codex-shim`'s compaction handling documented in the
-[Compaction section of `README.md`](../README.md#compaction): native
-`/responses/compact` is auto-detected, unsupported compaction endpoints and
-inline `compaction_trigger` items fall back to summary compaction with tools
+[Compaction section of `README.md`](../README.md#compaction): the example sets
+`native_compaction` to false. Both explicit compaction requests and inline
+`compaction_trigger` items use same-model summary compaction with tools
 disabled, and `codex-shim-compaction-v1:` summaries are expanded on subsequent
 turns while keeping foreign opaque compaction items out of other providers.
 
