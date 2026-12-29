@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import secrets
+import ssl
 import sys
 import time
 import uuid
@@ -11,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
 
+import aiohttp
 from aiohttp import ClientSession, ClientTimeout, web
 
 from .cursor_passthrough import (
@@ -68,6 +71,11 @@ class ShimServer:
         self.host = host
         self.timeout = ClientTimeout(total=None, sock_connect=120, sock_read=None)
         self.picker_token = secrets.token_urlsafe(32)
+
+    def _client_session(self, *, timeout: ClientTimeout | None = None) -> ClientSession:
+        ssl_ctx = _build_upstream_ssl_context()
+        connector = aiohttp.TCPConnector(ssl=ssl_ctx) if ssl_ctx is not True else None
+        return ClientSession(timeout=timeout or self.timeout, connector=connector)
 
     def app(self) -> web.Application:
         allowed_hosts = build_allowed_hosts(self.host)
@@ -496,8 +504,8 @@ class ShimServer:
             "session_id": request.headers.get("session_id", ""),
         }
         url = "https://chatgpt.com/backend-api/codex/responses"
-        async with ClientSession(timeout=self.timeout) as session:
-            upstream = await session.post(url, json=forwarded, headers=headers)
+        async with self._client_session() as session:
+            upstream = await _upstream_post(session, url, slug="chatgpt", json=forwarded, headers=headers)
             if upstream.status >= 400:
                 return await _error_response(upstream)
             if not forwarded.get("stream"):
@@ -562,8 +570,8 @@ class ShimServer:
             "session_id": request.headers.get("session_id", ""),
         }
         url = "https://chatgpt.com/backend-api/codex/responses/compact"
-        async with ClientSession(timeout=self.timeout) as session:
-            upstream = await session.post(url, json=forwarded, headers=headers)
+        async with self._client_session() as session:
+            upstream = await _upstream_post(session, url, slug="chatgpt", json=forwarded, headers=headers)
             if upstream.status >= 400:
                 return await _error_response(upstream)
             payload = await upstream.json(content_type=None)
@@ -706,7 +714,7 @@ class ShimServer:
         timeout = ClientTimeout(total=config.timeout + 5, sock_connect=config.timeout, sock_read=config.timeout)
 
         async def classify(system_prompt: str, user_content: str) -> str:
-            async with ClientSession(timeout=timeout) as session:
+            async with self._client_session(timeout=timeout) as session:
                 if model.is_anthropic:
                     url = _join_url(model.base_url, "/messages")
                     payload = {
@@ -753,8 +761,8 @@ class ShimServer:
         url = _join_url(route.base_url, "/chat/completions")
         headers = _openai_headers(route)
         _dump_debug_request(route.slug, url, body)
-        async with ClientSession(timeout=self.timeout) as session:
-            upstream = await session.post(url, json=body, headers=headers)
+        async with self._client_session() as session:
+            upstream = await _upstream_post(session, url, slug=route.slug, json=body, headers=headers)
             if upstream.status >= 400:
                 return await _error_response(upstream, slug=route.slug)
             if body.get("stream"):
@@ -773,8 +781,15 @@ class ShimServer:
         url = _join_url(route.base_url, "/chat/completions")
         headers = _openai_headers(route)
         _dump_debug_request(route.slug, url, body)
-        async with ClientSession(timeout=self.timeout) as session:
-            upstream = await session.post(url, json=body, headers=headers)
+        async with self._client_session() as session:
+            upstream = await _upstream_post(
+                session,
+                url,
+                slug=route.slug,
+                anthropic_errors=True,
+                json=body,
+                headers=headers,
+            )
             if upstream.status >= 400:
                 return await _anthropic_error_response(upstream)
             if body.get("stream"):
@@ -787,8 +802,8 @@ class ShimServer:
     ) -> web.StreamResponse:
         url = _join_url(route.base_url, "/messages")
         headers = _anthropic_headers(route)
-        async with ClientSession(timeout=self.timeout) as session:
-            upstream = await session.post(url, json=body, headers=headers)
+        async with self._client_session() as session:
+            upstream = await _upstream_post(session, url, slug=route.slug, json=body, headers=headers)
             if upstream.status >= 400:
                 return await _error_response(upstream)
             if body.get("stream"):
@@ -806,8 +821,15 @@ class ShimServer:
     ) -> web.StreamResponse:
         url = _join_url(route.base_url, "/messages")
         headers = _anthropic_headers(route)
-        async with ClientSession(timeout=self.timeout) as session:
-            upstream = await session.post(url, json=body, headers=headers)
+        async with self._client_session() as session:
+            upstream = await _upstream_post(
+                session,
+                url,
+                slug=route.slug,
+                anthropic_errors=True,
+                json=body,
+                headers=headers,
+            )
             if upstream.status >= 400:
                 return await _error_response(upstream, slug=route.slug)
             if body.get("stream"):
@@ -2158,6 +2180,51 @@ def _compact_response_payload(model: str, summary: str, usage: Any = None) -> di
     if usage is not None:
         payload["usage"] = usage
     return payload
+
+
+def _build_upstream_ssl_context() -> ssl.SSLContext | bool:
+    """Build the SSL context for upstream calls.
+
+    Honors explicit SSL_CERT_FILE/SSL_CERT_DIR overrides at call time (instead
+    of relying on aiohttp's import-time cache), and otherwise prefers the OS
+    native trust store via ``truststore`` when installed.
+    """
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+        return ssl.create_default_context()
+    try:
+        import truststore
+    except ImportError:
+        return True
+    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
+def _upstream_bad_gateway(detail: str, *, anthropic_errors: bool = False) -> web.HTTPBadGateway:
+    if anthropic_errors:
+        payload = {"type": "error", "error": {"type": "api_error", "message": detail}}
+    else:
+        payload = {"error": {"message": detail, "type": "upstream_connection_error"}}
+    return web.HTTPBadGateway(text=json.dumps(payload), content_type="application/json")
+
+
+async def _upstream_post(
+    session: ClientSession,
+    url: str,
+    *,
+    slug: str | None = None,
+    anthropic_errors: bool = False,
+    **kwargs: Any,
+):
+    label = f" ({slug})" if slug else ""
+    try:
+        return await session.post(url, **kwargs)
+    except aiohttp.ClientConnectorCertificateError as exc:
+        detail = f"Upstream TLS certificate verification failed for {exc.host}: {exc.os_error}"
+        print(f"[err] upstream TLS certificate verification failed{label} for {exc.host}: {exc.os_error}", flush=True)
+        raise _upstream_bad_gateway(detail, anthropic_errors=anthropic_errors) from exc
+    except aiohttp.ClientError as exc:
+        detail = f"Upstream request failed ({type(exc).__name__}): {exc}"
+        print(f"[err] upstream request failed{label} ({type(exc).__name__}): {exc}", flush=True)
+        raise _upstream_bad_gateway(detail, anthropic_errors=anthropic_errors) from exc
 
 
 async def _error_response(upstream, *, slug: str | None = None) -> web.Response:

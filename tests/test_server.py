@@ -1338,3 +1338,100 @@ async def test_switch_model_requires_slug(tmp_path, auth_missing):
         assert resp.status == 400
     finally:
         await shim_client.close()
+
+
+async def test_chatgpt_tls_cert_error_returns_502_without_leaking_token(tmp_path, monkeypatch, capsys):
+    import ssl
+    import aiohttp
+    from aiohttp.client_reqrep import ConnectionKey
+
+    secret_token = "sk-synthetic-chatgpt-secret-token"
+    auth = tmp_path / "auth.json"
+    auth.write_text(json.dumps({"tokens": {"access_token": secret_token, "account_id": "acct"}}))
+    monkeypatch.setattr("codex_shim.settings.DEFAULT_CODEX_AUTH", auth)
+    monkeypatch.setattr("codex_shim.server.DEFAULT_CODEX_AUTH", auth)
+    settings = tmp_path / "models.json"
+    settings.write_text('{"models":[]}')
+
+    key = ConnectionKey("chatgpt.com", 443, True, True, None, None, None)
+
+    async def failing_post(self, url, **kwargs):
+        raise aiohttp.ClientConnectorCertificateError(
+            key, ssl.SSLCertVerificationError(1, "certificate has expired")
+        )
+
+    monkeypatch.setattr("codex_shim.server.ClientSession.post", failing_post)
+
+    async with TestClient(TestServer(ShimServer(settings).app())) as client:
+        resp = await client.post("/v1/responses", json={"model": "gpt-5.5", "input": "hi", "stream": True})
+        assert resp.status == 502
+        data = await resp.json()
+        msg = data["error"]["message"]
+        assert "TLS certificate verification failed" in msg
+        assert "chatgpt.com" in msg
+        assert secret_token not in json.dumps(data)
+        assert secret_token not in capsys.readouterr().out
+
+
+async def test_byok_client_error_returns_502_in_provider_shape(tmp_path, monkeypatch, auth_missing):
+    import aiohttp
+
+    settings = tmp_path / "models.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "ext-chat",
+                        "model": "vendor/chat",
+                        "provider": "openai",
+                        "base_url": "https://api.example.invalid/v1",
+                        "api_key": "stub",
+                    }
+                ]
+            }
+        )
+    )
+
+    async def failing_post(self, url, **kwargs):
+        raise aiohttp.ClientConnectionError("connection reset")
+
+    monkeypatch.setattr("codex_shim.server.ClientSession.post", failing_post)
+
+    async with TestClient(TestServer(ShimServer(settings).app())) as client:
+        r_openai = await client.post("/v1/responses", json={"model": "ext-chat", "input": "hi"})
+        assert r_openai.status == 502
+        d_openai = await r_openai.json()
+        assert d_openai["error"]["type"] == "upstream_connection_error"
+
+        r_anth = await client.post(
+            "/v1/messages",
+            json={"model": "ext-chat", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r_anth.status == 502
+        d_anth = await r_anth.json()
+        assert d_anth["type"] == "error"
+        assert d_anth["error"]["type"] == "api_error"
+
+
+def test_build_upstream_ssl_context_modes(monkeypatch, tmp_path):
+    import ssl
+    import sys
+    import truststore
+    from codex_shim.server import _build_upstream_ssl_context
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    ctx_native = _build_upstream_ssl_context()
+    assert isinstance(ctx_native, truststore.SSLContext)
+
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing-ca.pem"))
+    called = []
+    fake_ctx = object()
+    monkeypatch.setattr(ssl, "create_default_context", lambda: (called.append(True), fake_ctx)[1])
+    assert _build_upstream_ssl_context() is fake_ctx
+    assert called == [True]
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.setitem(sys.modules, "truststore", None)
+    assert _build_upstream_ssl_context() is True
