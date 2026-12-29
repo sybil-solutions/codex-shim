@@ -1338,3 +1338,37 @@ async def test_switch_model_requires_slug(tmp_path, auth_missing):
         assert resp.status == 400
     finally:
         await shim_client.close()
+
+
+async def test_request_and_error_logs_omit_sensitive_details(capsys):
+    from codex_shim.server import _error_response, _log_incoming_request
+
+    _log_incoming_request(
+        "/v1/responses",
+        {
+            "model": "ext-model",
+            "stream": True,
+            "tools": [{"type": "function", "name": "secret_tool_name"}],
+            "input": [{"type": "function_call_output", "call_id": "call_secret_123", "output": "secret_prompt"}],
+        },
+    )
+
+    class FakeUpstream:
+        status = 400
+        content_type = "application/json"
+
+        async def text(self):
+            return '{"error":"secret_upstream_body"}'
+
+    resp = await _error_response(FakeUpstream(), slug="ext-model")
+    assert resp.status == 400
+    assert "secret_upstream_body" in resp.text
+
+    out = capsys.readouterr().out
+    assert "tools=1" in out
+    assert "items=1" in out
+    assert "secret_tool_name" not in out
+    assert "call_secret_123" not in out
+    assert "secret_prompt" not in out
+    assert "[err] upstream ext-model returned 400" in out
+    assert "secret_upstream_body" not in out

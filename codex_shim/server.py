@@ -2033,34 +2033,14 @@ class ClientDisconnected(Exception):
 
 
 def _log_incoming_request(endpoint: str, body: dict[str, Any]) -> None:
-    try:
-        tools = body.get("tools") or []
-        names = []
-        for t in tools[:80]:
-            if isinstance(t, dict):
-                name = t.get("name") or (t.get("function") or {}).get("name") or t.get("type")
-                if name:
-                    names.append(str(name))
-        input_items = body.get("input") or []
-        input_summary = []
-        if isinstance(input_items, list):
-            for item in input_items[-6:]:
-                if isinstance(item, dict):
-                    t = item.get("type") or item.get("role") or "?"
-                    extra = ""
-                    if t == "function_call":
-                        extra = f"({item.get('name', '?')})"
-                    elif t == "function_call_output":
-                        extra = f"(call_id={str(item.get('call_id', ''))[:24]})"
-                    input_summary.append(f"{t}{extra}")
-        print(
-            f"[req] {endpoint} model={body.get('model')!r} stream={body.get('stream')!r} "
-            f"tools={len(tools)} ({names[:8]}) "
-            f"input={len(input_items)} ({input_summary})",
-            flush=True,
-        )
-    except Exception as exc:
-        print(f"[req] failed to log: {exc}", flush=True)
+    items = body.get("input")
+    tools = body.get("tools")
+    print(
+        f"[req] {endpoint} model={body.get('model')!r} stream={body.get('stream') is True} "
+        f"tools={len(tools) if isinstance(tools, list) else 0} "
+        f"items={len(items) if isinstance(items, list) else 0}",
+        flush=True,
+    )
 
 
 async def _sse_lines(upstream) -> Any:
@@ -2164,7 +2144,7 @@ async def _error_response(upstream, *, slug: str | None = None) -> web.Response:
     text = await upstream.text()
     if slug:
         print(
-            f"[err] upstream {slug} returned {upstream.status}: {text[:500]}",
+            f"[err] upstream {slug} returned {upstream.status}",
             flush=True,
         )
     return web.Response(status=upstream.status, text=text, content_type=upstream.content_type or "text/plain")

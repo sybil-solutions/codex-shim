@@ -61,6 +61,8 @@ def host_guard_middleware(allowed_hosts: set[str]):
         hostname = host_only(request.headers.get("Host", "")).lower()
         if hostname not in allowed:
             raise web.HTTPForbidden(text="Forbidden: Host header not allowed")
+        if request.method == "POST" and request.path.startswith("/v1/") and "Origin" in request.headers:
+            raise web.HTTPForbidden(text="Browser requests cannot use local model credentials")
         return await handler(request)
 
     return _guard
