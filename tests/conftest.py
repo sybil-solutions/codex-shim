@@ -18,3 +18,8 @@ def _disable_cursor_passthrough_by_default(monkeypatch, request):
         "codex_shim.cli.cursor_passthrough_available",
     ):
         monkeypatch.setattr(target, _off, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _clear_require_codex_auth_by_default(monkeypatch):
+    monkeypatch.delenv("CODEX_SHIM_REQUIRE_CODEX_AUTH", raising=False)

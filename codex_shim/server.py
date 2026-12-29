@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import secrets
 import sys
@@ -62,6 +63,23 @@ CODEX_CONFIG_PATH = Path.home() / ".codex" / "config.toml"
 PICKER_TOKEN_HEADER = "X-Codex-Shim-Picker-Token"
 
 
+@web.middleware
+async def _require_codex_auth(request: web.Request, handler):
+    """For Desktop installations using the built-in provider and openai_base_url."""
+    if request.method == "POST" and request.path.startswith("/v1/"):
+        try:
+            auth = json.loads(DEFAULT_CODEX_AUTH.expanduser().read_text(encoding="utf-8-sig"))
+            token = auth["tokens"]["access_token"]
+        except (OSError, ValueError, TypeError, KeyError):
+            token = None
+        supplied = request.headers.get("Authorization", "")
+        if not isinstance(token, str) or not token or not secrets.compare_digest(
+            supplied.encode(), f"Bearer {token}".encode()
+        ):
+            raise web.HTTPUnauthorized(text="A matching local Codex session is required.")
+    return await handler(request)
+
+
 class ShimServer:
     def __init__(self, settings_path: Path = DEFAULT_SETTINGS, host: str = DEFAULT_HOST):
         self.settings = ModelSettings(settings_path)
@@ -71,9 +89,12 @@ class ShimServer:
 
     def app(self) -> web.Application:
         allowed_hosts = build_allowed_hosts(self.host)
+        middlewares = [host_guard_middleware(allowed_hosts)]
+        if os.environ.get("CODEX_SHIM_REQUIRE_CODEX_AUTH") == "1":
+            middlewares.append(_require_codex_auth)
         app = web.Application(
             client_max_size=64 * 1024 * 1024,
-            middlewares=[host_guard_middleware(allowed_hosts)],
+            middlewares=middlewares,
         )
         app.router.add_get("/health", self.health)
         app.router.add_get("/v1/models", self.models)

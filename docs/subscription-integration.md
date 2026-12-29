@@ -99,6 +99,26 @@ to stop listing ChatGPT passthrough entries immediately.
 - If `/health` reports `chatgpt_passthrough: false`, the daemon process may have
   been started before login or with `CODEX_SHIM_DISABLE_CHATGPT` set.
 
+### Existing Desktop installations using the built-in provider
+
+For a client that sends its ChatGPT bearer token to a loopback
+`openai_base_url`, install the optional desktop extra for zstd-compressed
+request bodies:
+
+```bash
+python -m pip install -e ".[desktop]"
+```
+
+Set `CODEX_SHIM_REQUIRE_CODEX_AUTH=1` in the shim process environment to
+require the current file-backed Codex login on `POST /v1/*` requests.
+Restart the shim after changing the flag. Token rotation is picked up on each
+request, and an absent or unreadable `~/.codex/auth.json` returns HTTP `401`.
+
+Keep the built-in provider, point `model_catalog_json` at the generated
+catalog and `openai_base_url` at the loopback listener including `/v1`. Use
+`codex-shim start` for this setup; `codex-shim enable` installs a custom
+provider with a placeholder bearer token and cannot use this guard.
+
 ---
 
 ## Cursor/Composer passthrough
