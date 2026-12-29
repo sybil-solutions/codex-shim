@@ -327,7 +327,7 @@ Recommended schema:
 
 The loader also accepts camelCase aliases (`baseUrl`, `apiKey`, `apiKeyEnv`,
 `displayName`, `maxContextLimit`, `maxOutputTokens`, `noImageSupport`,
-`extraHeaders`) and a legacy top-level `customModels` array, so existing model
+`reasoningEffort`, `extraHeaders`) and a legacy top-level `customModels` array, so existing model
 config exports can be used directly.
 
 The shim **never writes your API keys** into the generated catalog. Put literal
@@ -338,9 +338,55 @@ Supported `provider` values:
 
 | provider | upstream API |
 |---|---|
-| `openai` | OpenAI `/v1/chat/completions` |
-| `generic-chat-completion-api` | OpenAI-shaped chat completions |
+| `openai` | OpenAI `/v1/chat/completions` (default) or `<base_url>/responses` when `wire_api` is `"responses"` |
+| `generic-chat-completion-api` | OpenAI-shaped chat completions (default) or `<base_url>/responses` when `wire_api` is `"responses"` |
+| `openai-responses` / `responses` / `generic-responses-api` | Native Responses API `<base_url>/responses` |
 | `anthropic` | Anthropic `/v1/messages` |
+
+For custom providers that natively implement the OpenAI Responses API, opt in
+with `"wire_api": "responses"` (or camelCase `"wireApi": "responses"`) on an
+`openai` or `generic-chat-completion-api` entry, or use one of the Responses
+provider aliases above:
+
+```json
+{
+  "models": [
+    {
+      "slug": "custom-responses",
+      "model": "vendor/model-id",
+      "display_name": "Custom Responses Model",
+      "provider": "openai",
+      "wire_api": "responses",
+      "base_url": "https://api.example.com/custom-prefix",
+      "api_key_env": "CUSTOM_API_KEY"
+    }
+  ]
+}
+```
+
+Native Responses route behavior:
+
+- **URL joining.** `/responses` is appended once to `base_url` (preserving
+  custom path prefixes such as `/oai` or `/api/v1`, and leaving URLs that
+  already end in `/responses` unchanged). `/v1/responses/compact` targets
+  `<responses-url>/compact`.
+- **Credential isolation.** Outbound requests use only the route's configured
+  API key and `extra_headers`. Incoming ChatGPT `Authorization`,
+  `chatgpt-account-id`, `session_id`, `OpenAI-Beta`, `originator`, and cookie
+  headers are never forwarded. Missing credentials fail closed with HTTP 401
+  and never fall back to `CURSOR_API_KEY` or ChatGPT passthrough.
+- **Error passthrough.** Upstream 4xx/5xx responses (including HTTP 402 credit
+  errors) are returned directly without retrying another provider.
+- **Compaction and continuation IDs.** See the Compaction section below for
+  native `/responses/compact` auto-detection, summary fallback, and inline
+  `compaction_trigger` handling. When a `previous_response_id` was previously
+  returned by a different provider or route in the same shim instance, it is
+  stripped before forwarding to avoid cross-provider continuation errors;
+  same-route and unknown IDs are preserved.
+
+For a worked provider example, see
+[`docs/allmodels-responses.md`](docs/allmodels-responses.md) and
+[`examples/allmodels-responses.models.json`](examples/allmodels-responses.models.json).
 
 The shim also accepts Anthropic Messages requests at
 `http://127.0.0.1:8765/v1/messages`. For `openai` and
@@ -357,11 +403,18 @@ Useful model fields:
 | field | behavior |
 |---|---|
 | `display_name` | Human-readable picker label. |
+| `wire_api` | Optional protocol override (`responses`, `chat`, or `messages`). |
+| `native_compaction` | Optional boolean for native Responses routes (`true` to require upstream `/responses/compact` and pass through `compaction_trigger`; `false` to always summarize; omitted to auto-detect). |
+| `reasoning_effort` | Optional explicit effort override (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; alias `reasoningEffort`). Sets `reasoning.effort` on native Responses routes (preserving sibling fields such as `summary`) and `reasoning_effort` on OpenAI chat-completions routes (including `/v1/messages` translated to chat completions), and restricts the generated catalog entry to that single level. Rejected for `anthropic` providers. Unconfigured routes and ChatGPT passthrough are left untouched. |
 | `api_key_env` | Name of an environment variable that contains the upstream API key. |
 | `max_context_limit` | Catalog context window and compaction limits. |
-| `max_output_tokens` | Default max output when translating to Anthropic. |
+| `max_output_tokens` | Default max output when translating to Anthropic, or default `max_output_tokens` on native Responses routes when omitted. |
 | `no_image_support` | When true, catalog advertises text-only input. |
 | `extra_headers` | Optional upstream headers merged into requests. |
+
+When `reasoning_effort` is configured, note that an upstream response echoing
+`reasoning.effort` confirms only the API parameter setting and cannot prove
+internal model reasoning compute.
 
 ### OpenCode Go
 
@@ -729,6 +782,7 @@ Codex can compact long sessions through `POST /v1/responses/compact`.
 | route | behavior |
 |---|---|
 | ChatGPT passthrough (`gpt-5.5` / `openai-gpt-5-5*`) | Forwards to ChatGPT's native `/backend-api/codex/responses/compact` endpoint and rewrites returned model metadata back to the requested shim slug. |
+| BYOK native Responses providers (`wire_api: "responses"` or `openai-responses`) | Auto-detects upstream `/responses/compact`; when unsupported (404/405/501), summarizes with the same configured model and tools disabled. Inline `compaction_trigger` items on `/v1/responses` are also handled via summary compaction and returned as a single shim-encoded `compaction` output item. |
 | BYOK OpenAI/chat-completions providers | Sends a non-streaming summarization request through `/chat/completions`, then returns a Responses-shaped compacted window whose `output` can be used as the next `input`. |
 | BYOK Anthropic providers | Sends a non-streaming compact request through `/messages`, then returns the same Responses-shaped compacted window. |
 
@@ -736,6 +790,32 @@ The BYOK path intentionally strips provider-hostile fields such as `stream` and
 `service_tier` before forwarding. It preserves the practical Codex behavior — a
 smaller next context window — without pretending third-party chat APIs can emit
 OpenAI's opaque encrypted compaction items.
+
+On native Responses routes, summary-based compaction:
+
+- preserves user constraints, decisions, pending work, recent turns, and
+  completed tool call/result outcomes without calling or replaying tools;
+- strips `compaction_trigger` before forwarding and rejects empty, truncated,
+  or tool-call summary outputs (with at most one retry) without replacing the
+  existing context;
+- surfaces HTTP errors such as `402` directly with zero retries and no fallback
+  to another provider;
+- encodes summaries with a `codex-shim-compaction-v1:` prefix so subsequent
+  turns expand them back into readable context while keeping foreign opaque
+  compaction items out of other providers;
+- omits per-model `reasoning_effort` overrides during summary compaction so
+  reasoning tokens do not truncate the summary response;
+- returns HTTP `426` for `GET /v1/responses` WebSocket upgrades so clients fall
+  back immediately to HTTP SSE.
+
+Set `"native_compaction": true` on a model to require upstream compaction
+without summary fallback, or `"native_compaction": false` to always use
+summary compaction.
+
+If an existing long thread is already blocked by an earlier unsupported
+`compaction_trigger` error, test resuming on a copy or branch first while
+keeping the original history untouched. If resuming still fails, start a fresh
+thread with a concise handoff summary.
 
 ---
 

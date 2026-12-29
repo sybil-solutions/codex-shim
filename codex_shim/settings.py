@@ -16,6 +16,10 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 PROVIDER_NAME = "codex_shim"
 CHATGPT_MODEL_SLUG = "gpt-5.5"
+OPENAI_CHAT_PROVIDERS = frozenset({"openai", "generic-chat-completion-api"})
+RESPONSES_PROVIDERS = frozenset({"openai-responses", "responses", "generic-responses-api"})
+VALID_WIRE_APIS = frozenset({"", "responses", "chat", "chat_completions", "chat-completions", "messages"})
+VALID_REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 FALLBACK_CHATGPT_PASSTHROUGH_SLUGS = (
     "gpt-5.5",
     "gpt-5.4",
@@ -179,6 +183,9 @@ class ShimModel:
     max_context_limit: int | None = None
     max_output_tokens: int | None = None
     no_image_support: bool = False
+    wire_api: str = ""
+    native_compaction: bool | None = None
+    reasoning_effort: str | None = None
     extra_headers: dict[str, str] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -187,8 +194,18 @@ class ShimModel:
         return self.provider == "anthropic"
 
     @property
+    def is_responses(self) -> bool:
+        if self.wire_api == "responses":
+            return True
+        if self.wire_api in {"chat", "chat_completions", "chat-completions", "messages"}:
+            return False
+        return self.provider in RESPONSES_PROVIDERS
+
+    @property
     def is_openai_chat(self) -> bool:
-        return self.provider in {"openai", "generic-chat-completion-api"}
+        if self.is_responses:
+            return False
+        return self.provider in OPENAI_CHAT_PROVIDERS
 
 
 class ModelSettings:
@@ -200,7 +217,7 @@ class ModelSettings:
             if self.path == DEFAULT_SETTINGS:
                 return []
             raise FileNotFoundError(self.path)
-        data = json.loads(self.path.read_text())
+        data = json.loads(self.path.read_text(encoding="utf-8-sig"))
         rows = _model_rows(data)
         model_counts: dict[str, int] = {}
         for row in rows:
@@ -220,12 +237,62 @@ class ModelSettings:
             index = int(row.get("index", fallback_index))
             display_name = str(_field(row, "display_name", "displayName", default=model)).strip()
             slug_base = str(row.get("slug") or (display_name if model_counts.get(model, 0) > 1 else model))
-            slug = slugify(slug_base)
+            # A saved thread refers to the exact configured slug, including version dots.
+            if row.get("slug") and re.fullmatch(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)+", slug_base):
+                slug = slug_base
+            else:
+                slug = slugify(slug_base)
             if slug in used:
                 slug = f"{slug}-{index}"
             while slug in used:
                 slug = f"{slug}-{len(used)}"
             used.add(slug)
+
+            wire_api = str(_field(row, "wire_api", "wireApi", default="") or "").strip().lower()
+            if wire_api not in VALID_WIRE_APIS:
+                raise ValueError(
+                    f"Unsupported wire_api {wire_api!r} for model {model!r}. "
+                    "Expected 'responses', 'chat', or 'messages'."
+                )
+            if provider == "anthropic" and wire_api == "responses":
+                raise ValueError(
+                    f"Model {model!r} cannot combine provider 'anthropic' with wire_api 'responses'."
+                )
+            if provider in RESPONSES_PROVIDERS and wire_api in {
+                "chat",
+                "chat_completions",
+                "chat-completions",
+                "messages",
+            }:
+                raise ValueError(
+                    f"Model {model!r} cannot combine provider {provider!r} with wire_api {wire_api!r}."
+                )
+            is_responses = wire_api == "responses" or (not wire_api and provider in RESPONSES_PROVIDERS)
+            raw_native_compaction = _field(row, "native_compaction", "nativeCompaction", default=None)
+            if raw_native_compaction is None:
+                native_compaction: bool | None = None
+            elif isinstance(raw_native_compaction, bool):
+                native_compaction = raw_native_compaction
+            else:
+                raise ValueError(
+                    f"Invalid native_compaction {raw_native_compaction!r} for model {model!r}. "
+                    "Expected a boolean or null."
+                )
+
+            raw_effort = _field(row, "reasoning_effort", "reasoningEffort")
+            if raw_effort is None:
+                reasoning_effort = None
+            elif isinstance(raw_effort, str) and raw_effort.strip().lower() in VALID_REASONING_EFFORTS:
+                reasoning_effort = raw_effort.strip().lower()
+            else:
+                raise ValueError(
+                    f"Invalid reasoning_effort {raw_effort!r} for model {model!r}. "
+                    f"Expected one of: {', '.join(VALID_REASONING_EFFORTS)}."
+                )
+            if reasoning_effort is not None and provider == "anthropic":
+                raise ValueError(
+                    f"Model {model!r} cannot combine provider 'anthropic' with reasoning_effort {reasoning_effort!r}."
+                )
 
             extra_headers = {
                 str(k): str(v)
@@ -235,9 +302,15 @@ class ModelSettings:
             api_key_env = str(_field(row, "api_key_env", "apiKeyEnv", default="")).strip()
             api_key = str(_field(row, "api_key", "apiKey", default=""))
             if api_key_env:
-                api_key = os.environ.get(api_key_env, api_key).strip()
+                env_value = os.environ.get(api_key_env, "").strip()
+                api_key = env_value if env_value else _resolve_api_key(api_key, allow_cursor_fallback=False)
             else:
-                api_key = _resolve_api_key(api_key)
+                allow_cursor_fallback = _allows_cursor_key_fallback(
+                    model,
+                    base_url,
+                    is_responses=is_responses,
+                )
+                api_key = _resolve_api_key(api_key, allow_cursor_fallback=allow_cursor_fallback)
             models.append(
                 ShimModel(
                     slug=slug,
@@ -250,6 +323,9 @@ class ModelSettings:
                     max_context_limit=_int_or_none(_field(row, "max_context_limit", "maxContextLimit")),
                     max_output_tokens=_int_or_none(_field(row, "max_output_tokens", "maxOutputTokens")),
                     no_image_support=bool(_field(row, "no_image_support", "noImageSupport", default=False)),
+                    wire_api=wire_api,
+                    native_compaction=native_compaction,
+                    reasoning_effort=reasoning_effort,
                     extra_headers=extra_headers,
                     raw=row,
                 )
@@ -330,17 +406,24 @@ def _field(row: dict[str, Any], *keys: str, default: Any = None) -> Any:
     return default
 
 
-def _resolve_api_key(value: str) -> str:
+def _allows_cursor_key_fallback(model: str, base_url: str, *, is_responses: bool) -> bool:
+    if is_responses:
+        return False
+    return "cursor" in base_url.lower() or "composer" in model.lower()
+
+
+def _resolve_api_key(value: str, *, allow_cursor_fallback: bool = False) -> str:
     raw = value.strip()
     if raw.startswith("${") and raw.endswith("}"):
-        raw = os.environ.get(raw[2:-1].strip(), "")
-    if not raw and DEFAULT_CURSOR_API_KEY_FILE.exists():
-        try:
-            raw = DEFAULT_CURSOR_API_KEY_FILE.read_text().strip()
-        except OSError:
-            raw = ""
-    if not raw:
-        raw = os.environ.get("CURSOR_API_KEY", "").strip()
+        return os.environ.get(raw[2:-1].strip(), "").strip()
+    if not raw and allow_cursor_fallback:
+        if DEFAULT_CURSOR_API_KEY_FILE.exists():
+            try:
+                raw = DEFAULT_CURSOR_API_KEY_FILE.read_text().strip()
+            except OSError:
+                raw = ""
+        if not raw:
+            raw = os.environ.get("CURSOR_API_KEY", "").strip()
     return raw
 
 
